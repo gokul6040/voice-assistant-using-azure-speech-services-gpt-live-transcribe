@@ -1,0 +1,1972 @@
+from __future__ import annotations
+
+import base64
+import json
+import math
+import os
+import queue
+import re
+import sys
+import threading
+import time
+import traceback
+import unicodedata
+import warnings
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable, Sequence
+from urllib.parse import urlencode, urlparse
+
+
+SUPPORTED_LANGUAGES = ("ar-SA", "en-US", "ml-IN")
+OPENAI_TRANSCRIPTION_LANGUAGES = ("ar", "en", "ml")
+OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
+OPENAI_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
+OPENAI_AUDIO_SAMPLE_RATE = 24_000
+OPENAI_AUDIO_FRAME_MS = 20
+
+VOICE_BY_LANGUAGE = {
+    "ar-SA": "ar-SA-ZariyahNeural",
+    "en-US": "en-US-AvaMultilingualNeural",
+    "ml-IN": "ml-IN-SobhanaNeural",
+}
+
+LANGUAGE_DETAILS = {
+    "ar-SA": (
+        "Arabic",
+        "Modern Standard Arabic in Arabic script, with natural Saudi wording when appropriate",
+    ),
+    "en-US": (
+        "English",
+        "clear international English suitable for users in Saudi Arabia",
+    ),
+    "ml-IN": ("Malayalam", "Malayalam script"),
+}
+
+
+class VoiceDemoError(RuntimeError):
+    """An expected, user-actionable application error."""
+
+
+def _environment_int(name: str, default: int, *, minimum: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise VoiceDemoError(f"{name} must be a whole number.") from exc
+    if value < minimum:
+        raise VoiceDemoError(f"{name} must be at least {minimum}.")
+    return value
+
+
+@dataclass(frozen=True)
+class Settings:
+    speech_key: str
+    speech_endpoint: str
+    speech_region: str
+    azure_openai_api_key: str
+    azure_openai_endpoint: str
+    azure_openai_deployment: str
+    search_country: str = "SA"
+    search_city: str = "Riyadh"
+    search_region: str = "Riyadh"
+    search_timezone: str = "Asia/Riyadh"
+    transcription_provider: str = "azure_openai"
+    azure_transcription_api_key: str = ""
+    azure_transcription_endpoint: str = ""
+    azure_transcription_deployment: str = OPENAI_TRANSCRIPTION_MODEL
+    openai_api_key: str = ""
+    openai_realtime_url: str = OPENAI_REALTIME_URL
+    openai_transcription_model: str = OPENAI_TRANSCRIPTION_MODEL
+    openai_transcription_delay: str = "low"
+    openai_transcription_prompt: str = (
+        "A voice assistant conversation in Saudi Arabia. Speakers may use Saudi "
+        "Arabic, English, Malayalam, or switch between those languages."
+    )
+    openai_transcription_keywords: tuple[str, ...] = ()
+    openai_safety_identifier: str = ""
+    local_vad_rms_threshold: int = 450
+    local_vad_silence_ms: int = 700
+
+    @classmethod
+    def from_environment(cls) -> "Settings":
+        return cls(
+            speech_key=os.getenv("SPEECH_KEY", "").strip(),
+            speech_endpoint=os.getenv("SPEECH_ENDPOINT", "").strip(),
+            speech_region=os.getenv("SPEECH_REGION", "").strip(),
+            azure_openai_api_key=os.getenv("AZURE_OPENAI_API_KEY", "").strip(),
+            azure_openai_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT", "").strip(),
+            azure_openai_deployment=os.getenv(
+                "AZURE_OPENAI_DEPLOYMENT", "voice-web-demo"
+            ).strip(),
+            search_country=os.getenv("WEB_SEARCH_COUNTRY", "SA").strip(),
+            search_city=os.getenv("WEB_SEARCH_CITY", "Riyadh").strip(),
+            search_region=os.getenv("WEB_SEARCH_REGION", "Riyadh").strip(),
+            search_timezone=os.getenv(
+                "WEB_SEARCH_TIMEZONE", "Asia/Riyadh"
+            ).strip(),
+            transcription_provider=os.getenv(
+                "TRANSCRIPTION_PROVIDER", "azure_openai"
+            ).strip().lower(),
+            azure_transcription_api_key=os.getenv(
+                "AZURE_TRANSCRIPTION_API_KEY", ""
+            ).strip(),
+            azure_transcription_endpoint=os.getenv(
+                "AZURE_TRANSCRIPTION_ENDPOINT", ""
+            ).strip(),
+            azure_transcription_deployment=os.getenv(
+                "AZURE_TRANSCRIPTION_DEPLOYMENT", OPENAI_TRANSCRIPTION_MODEL
+            ).strip(),
+            openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
+            openai_realtime_url=os.getenv(
+                "OPENAI_REALTIME_URL", OPENAI_REALTIME_URL
+            ).strip(),
+            openai_transcription_model=os.getenv(
+                "OPENAI_TRANSCRIPTION_MODEL", OPENAI_TRANSCRIPTION_MODEL
+            ).strip(),
+            openai_transcription_delay=os.getenv(
+                "OPENAI_TRANSCRIPTION_DELAY", "low"
+            ).strip().lower(),
+            openai_transcription_prompt=os.getenv(
+                "OPENAI_TRANSCRIPTION_PROMPT",
+                (
+                    "A voice assistant conversation in Saudi Arabia. Speakers may "
+                    "use Saudi Arabic, English, Malayalam, or switch between those "
+                    "languages."
+                ),
+            ).strip(),
+            openai_transcription_keywords=tuple(
+                keyword.strip()
+                for keyword in os.getenv("OPENAI_TRANSCRIPTION_KEYWORDS", "").split(",")
+                if keyword.strip()
+            ),
+            openai_safety_identifier=os.getenv(
+                "OPENAI_SAFETY_IDENTIFIER", ""
+            ).strip(),
+            local_vad_rms_threshold=_environment_int(
+                "LOCAL_VAD_RMS_THRESHOLD", 450, minimum=1
+            ),
+            local_vad_silence_ms=_environment_int(
+                "LOCAL_VAD_SILENCE_MS", 700, minimum=200
+            ),
+        )
+
+    def missing_values(self) -> list[str]:
+        missing = []
+        if not self.speech_key:
+            missing.append("SPEECH_KEY")
+        if not self.speech_endpoint and not self.speech_region:
+            missing.append("SPEECH_ENDPOINT (or SPEECH_REGION)")
+        if not self.azure_openai_api_key:
+            missing.append("AZURE_OPENAI_API_KEY")
+        if not self.azure_openai_endpoint:
+            missing.append("AZURE_OPENAI_ENDPOINT")
+        if not self.azure_openai_deployment:
+            missing.append("AZURE_OPENAI_DEPLOYMENT")
+        return missing
+
+
+@dataclass(frozen=True)
+class Source:
+    title: str
+    url: str
+
+
+@dataclass(frozen=True)
+class AssistantReply:
+    display_text: str
+    spoken_text: str
+    sources: tuple[Source, ...]
+    web_search_used: bool
+
+
+@dataclass(frozen=True)
+class ConversationTurn:
+    user_text: str
+    assistant_text: str
+
+
+@dataclass(frozen=True)
+class RecognitionTiming:
+    listening_started_at: float | None
+    speech_started_at: float | None
+    speech_ended_at: float | None
+    transcript_received_at: float
+
+
+@dataclass(frozen=True)
+class RecognizedUtterance:
+    transcript: str
+    locale: str
+    timing: RecognitionTiming
+
+
+@dataclass(frozen=True)
+class SpeechGateOutput:
+    audio: bytes = b""
+    speech_started_at: float | None = None
+    speech_ended_at: float | None = None
+    commit: bool = False
+    clear: bool = False
+
+
+def detect_transcript_locale(transcript: str, *, default: str = "en-US") -> str:
+    """Select the response/TTS locale from the dominant Unicode script."""
+    counts = {"ar-SA": 0, "en-US": 0, "ml-IN": 0}
+    for character in transcript:
+        codepoint = ord(character)
+        if (
+            0x0600 <= codepoint <= 0x06FF
+            or 0x0750 <= codepoint <= 0x077F
+            or 0x08A0 <= codepoint <= 0x08FF
+            or 0xFB50 <= codepoint <= 0xFDFF
+            or 0xFE70 <= codepoint <= 0xFEFF
+        ):
+            counts["ar-SA"] += 1
+        elif 0x0D00 <= codepoint <= 0x0D7F:
+            counts["ml-IN"] += 1
+        elif (
+            "A" <= character <= "Z"
+            or "a" <= character <= "z"
+            or 0x00C0 <= codepoint <= 0x024F
+        ):
+            counts["en-US"] += 1
+
+    highest = max(counts.values(), default=0)
+    if highest == 0:
+        return default
+    winners = [locale for locale, count in counts.items() if count == highest]
+    if default in winners:
+        return default
+    return winners[0]
+
+
+_EXPLICIT_RESPONSE_LANGUAGE_PATTERNS = {
+    "en-US": (
+        r"^\s*(?:(?:oh|hey|okay|ok)[,\s]+)?(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:say|tell|answer|reply|translate|repeat|speak)\b.{0,80}\b(?:in|into)\s+english\b",
+        r"^\s*(?:please\s+)?(?:say|tell|answer|reply|translate|repeat|speak)\b.{0,80}\b(?:in|into)\s+english\b",
+        r"^\s*(?:in|into)\s+english(?:\s+please)?\s*[?.!]*$",
+        r"(?:english\s*ൽ|ഇംഗ്ലീഷിൽ)\s*(?:പറയാമോ|പറഞ്ഞുതരാമോ|പറഞ്ഞാലാമോ|പറയൂ|പറയുക|സംസാരിക്കാമോ|മാറ്റിത്തരാമോ|മാറ്റാമോ)",
+        r"(?:قل|تكلم|تحدث|أجب|ترجم).{0,60}(?:بالإنجليزية|بالانجليزية)",
+    ),
+    "ar-SA": (
+        r"^\s*(?:(?:oh|hey|okay|ok)[,\s]+)?(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:say|tell|answer|reply|translate|repeat|speak)\b.{0,80}\b(?:in|into)\s+arabic\b",
+        r"^\s*(?:please\s+)?(?:say|tell|answer|reply|translate|repeat|speak)\b.{0,80}\b(?:in|into)\s+arabic\b",
+        r"^\s*(?:in|into)\s+arabic(?:\s+please)?\s*[?.!]*$",
+        r"(?:arabic\s*ൽ|അറബിയിൽ)\s*(?:പറയാമോ|പറഞ്ഞുതരാമോ|പറഞ്ഞാലാമോ|പറയൂ|പറയുക|സംസാരിക്കാമോ|മാറ്റിത്തരാമോ|മാറ്റാമോ)",
+        r"(?:قل|تكلم|تحدث|أجب|ترجم).{0,60}بالعربية",
+    ),
+    "ml-IN": (
+        r"^\s*(?:(?:oh|hey|okay|ok)[,\s]+)?(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:say|tell|answer|reply|translate|repeat|speak)\b.{0,80}\b(?:in|into)\s+malayalam\b",
+        r"^\s*(?:please\s+)?(?:say|tell|answer|reply|translate|repeat|speak)\b.{0,80}\b(?:in|into)\s+malayalam\b",
+        r"^\s*(?:in|into)\s+malayalam(?:\s+please)?\s*[?.!]*$",
+        r"(?:malayalam\s*ൽ|മലയാളത്തിൽ)\s*(?:പറയാമോ|പറഞ്ഞുതരാമോ|പറഞ്ഞാലാമോ|പറയൂ|പറയുക|സംസാരിക്കാമോ|മാറ്റിത്തരാമോ|മാറ്റാമോ)",
+        r"(?:قل|تكلم|تحدث|أجب|ترجم).{0,60}بالمالايالامية",
+    ),
+}
+
+
+def response_locale_for_request(transcript: str, detected_locale: str) -> str:
+    """Honor an explicit request to answer in another supported language."""
+    normalized = transcript.casefold()
+    for locale, patterns in _EXPLICIT_RESPONSE_LANGUAGE_PATTERNS.items():
+        if any(re.search(pattern, normalized) for pattern in patterns):
+            return locale
+    return detected_locale
+
+
+_PASSIVE_ACKNOWLEDGEMENTS = {
+    "hm",
+    "hmm",
+    "hmmm",
+    "mm",
+    "mmm",
+    "mhm",
+    "uhhuh",
+    "ഹ്മ്",
+    "മ്മ്",
+    "ഉം",
+    "همم",
+    "ممم",
+}
+
+
+def is_passive_acknowledgement(transcript: str) -> bool:
+    """Return true for a standalone filler that does not need an answer."""
+    normalized = "".join(
+        character
+        for character in transcript.casefold()
+        if character.isalnum() or unicodedata.category(character).startswith("M")
+    )
+    return normalized in _PASSIVE_ACKNOWLEDGEMENTS
+
+
+def pcm16_rms(audio: bytes) -> int:
+    """Return the RMS level of native little-endian signed 16-bit PCM."""
+    if len(audio) < 2:
+        return 0
+    usable = audio[: len(audio) - (len(audio) % 2)]
+    samples = memoryview(usable).cast("h")
+    if not samples:
+        return 0
+    mean_square = sum(sample * sample for sample in samples) / len(samples)
+    return int(math.sqrt(mean_square))
+
+
+class LocalSpeechGate:
+    """Gate microphone PCM locally so only speech and short padding are uploaded."""
+
+    def __init__(
+        self,
+        *,
+        frame_ms: int = OPENAI_AUDIO_FRAME_MS,
+        rms_threshold: int = 450,
+        silence_ms: int = 700,
+        prefix_ms: int = 300,
+        start_ms: int = 60,
+        minimum_speech_ms: int = 160,
+        maximum_speech_ms: int = 90_000,
+    ):
+        self.frame_ms = frame_ms
+        self.rms_threshold = rms_threshold
+        self.silence_frames = max(1, math.ceil(silence_ms / frame_ms))
+        self.prefix_frames = max(1, math.ceil(prefix_ms / frame_ms))
+        self.start_frames = max(1, math.ceil(start_ms / frame_ms))
+        self.minimum_voice_frames = max(1, math.ceil(minimum_speech_ms / frame_ms))
+        self.maximum_frames = max(1, math.ceil(maximum_speech_ms / frame_ms))
+        self.reset()
+
+    def reset(self) -> None:
+        self._prefix: deque[bytes] = deque(maxlen=self.prefix_frames)
+        self._speaking = False
+        self._voice_run = 0
+        self._voice_frames = 0
+        self._sent_frames = 0
+        self._silent_frames = 0
+        self._last_voice_at: float | None = None
+        self._noise_rms = max(1.0, self.rms_threshold / 3)
+
+    def _is_voice(self, frame: bytes) -> bool:
+        level = pcm16_rms(frame)
+        adaptive_threshold = max(self.rms_threshold, int(self._noise_rms * 3.0))
+        is_voice = level >= adaptive_threshold
+        if not self._speaking and not is_voice:
+            self._noise_rms = (self._noise_rms * 0.95) + (level * 0.05)
+        return is_voice
+
+    def process(self, frame: bytes, *, now: float) -> SpeechGateOutput:
+        is_voice = self._is_voice(frame)
+
+        if not self._speaking:
+            self._prefix.append(frame)
+            self._voice_run = self._voice_run + 1 if is_voice else 0
+            if self._voice_run < self.start_frames:
+                return SpeechGateOutput()
+
+            self._speaking = True
+            self._voice_frames = self._voice_run
+            self._sent_frames = len(self._prefix)
+            self._silent_frames = 0
+            self._last_voice_at = now
+            started_at = now - ((self._voice_run - 1) * self.frame_ms / 1000)
+            buffered_audio = b"".join(self._prefix)
+            self._prefix.clear()
+            return SpeechGateOutput(
+                audio=buffered_audio,
+                speech_started_at=started_at,
+            )
+
+        self._sent_frames += 1
+        if is_voice:
+            self._voice_frames += 1
+            self._silent_frames = 0
+            self._last_voice_at = now
+        else:
+            self._silent_frames += 1
+
+        should_finish = (
+            self._silent_frames >= self.silence_frames
+            or self._sent_frames >= self.maximum_frames
+        )
+        if not should_finish:
+            return SpeechGateOutput(audio=frame)
+
+        speech_ended_at = self._last_voice_at or now
+        has_enough_speech = self._voice_frames >= self.minimum_voice_frames
+        output = SpeechGateOutput(
+            audio=frame,
+            speech_ended_at=speech_ended_at,
+            commit=has_enough_speech,
+            clear=not has_enough_speech,
+        )
+        self.reset()
+        return output
+
+
+class SessionMemory:
+    """Keep a bounded, temporary conversation history in application memory."""
+
+    def __init__(self, *, max_turns: int = 20):
+        if max_turns < 1:
+            raise ValueError("max_turns must be at least 1")
+        self.max_turns = max_turns
+        self._turns: list[ConversationTurn] = []
+
+    @property
+    def turns(self) -> tuple[ConversationTurn, ...]:
+        return tuple(self._turns)
+
+    def add(self, user_text: str, assistant_text: str) -> None:
+        self._turns.append(
+            ConversationTurn(
+                user_text=user_text.strip(),
+                assistant_text=assistant_text.strip(),
+            )
+        )
+        if len(self._turns) > self.max_turns:
+            del self._turns[: len(self._turns) - self.max_turns]
+
+    def clear(self) -> None:
+        self._turns.clear()
+
+
+def _load_dotenv() -> None:
+    try:
+        from dotenv import load_dotenv
+    except ImportError as exc:
+        raise VoiceDemoError(
+            "python-dotenv is not installed. Run: python -m pip install -r requirements.txt"
+        ) from exc
+    load_dotenv()
+
+
+def azure_openai_base_url(endpoint: str) -> str:
+    """Normalize an Azure OpenAI resource endpoint to its v1 API base URL."""
+    endpoint = endpoint.strip().rstrip("/")
+    if endpoint.lower().endswith("/openai/v1"):
+        return endpoint + "/"
+    return endpoint + "/openai/v1/"
+
+
+def _value(item: Any, name: str, default: Any = None) -> Any:
+    if isinstance(item, dict):
+        return item.get(name, default)
+    return getattr(item, name, default)
+
+
+def response_used_web_search(response: Any) -> bool:
+    return any(
+        _value(item, "type") == "web_search_call"
+        for item in (_value(response, "output", []) or [])
+    )
+
+
+def citation_spans(response: Any) -> tuple[tuple[int, int], ...]:
+    spans: set[tuple[int, int]] = set()
+    for item in _value(response, "output", []) or []:
+        if _value(item, "type") != "message":
+            continue
+        for content in _value(item, "content", []) or []:
+            for annotation in _value(content, "annotations", []) or []:
+                if _value(annotation, "type") != "url_citation":
+                    continue
+                start = _value(annotation, "start_index")
+                end = _value(annotation, "end_index")
+                if isinstance(start, int) and isinstance(end, int) and end > start:
+                    spans.add((start, end))
+    return tuple(sorted(spans))
+
+
+def extract_sources(response: Any, *, limit: int = 10) -> tuple[Source, ...]:
+    """Collect cited titles first, then any additional consulted source URLs."""
+    sources: list[Source] = []
+    seen_urls: set[str] = set()
+
+    def add(url: str, title: str = "") -> None:
+        url = (url or "").strip()
+        if not url or url in seen_urls or len(sources) >= limit:
+            return
+        seen_urls.add(url)
+        fallback_title = urlparse(url).netloc or "Web source"
+        sources.append(Source(title=(title or fallback_title).strip(), url=url))
+
+    output = _value(response, "output", []) or []
+    for item in output:
+        if _value(item, "type") != "message":
+            continue
+        for content in _value(item, "content", []) or []:
+            for annotation in _value(content, "annotations", []) or []:
+                if _value(annotation, "type") == "url_citation":
+                    add(_value(annotation, "url", ""), _value(annotation, "title", ""))
+
+    for item in output:
+        if _value(item, "type") != "web_search_call":
+            continue
+        action = _value(item, "action", {}) or {}
+        for source in _value(action, "sources", []) or []:
+            add(_value(source, "url", ""), _value(source, "title", ""))
+
+    return tuple(sources)
+
+
+def clean_for_speech(
+    text: str, annotated_spans: Iterable[tuple[int, int]] = ()
+) -> str:
+    """Remove URLs, citation markers, and Markdown that should not be spoken."""
+    for start, end in sorted(set(annotated_spans), reverse=True):
+        if 0 <= start < end <= len(text):
+            text = text[:start] + text[end:]
+
+    text = re.sub(
+        r"\s*\(\s*\[[^\]]+\]\(https?://[^)]+\)\s*\)", "", text
+    )
+    text = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", text)
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"\ue200cite\ue202.*?\ue201", "", text)
+    text = re.sub(r"【[^】]*】", "", text)
+    text = re.sub(r"\[(?:\d+[\s,;\-]*)+\]", "", text)
+    text = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", text)
+    text = re.sub(r"[*_`~]", "", text)
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{2,}", "\n", text)
+    return text.strip()
+
+
+_COMMON_ABBREVIATIONS = {
+    "dr",
+    "mr",
+    "mrs",
+    "ms",
+    "prof",
+    "sr",
+    "jr",
+    "vs",
+    "etc",
+}
+
+
+def pop_complete_sentences(text: str) -> tuple[tuple[str, ...], str]:
+    """Return complete sentence chunks plus the unfinished streaming remainder."""
+    chunks: list[str] = []
+    chunk_start = 0
+    boundary_pattern = re.compile(r"[.!?।॥]+[\"'”’\)\]]*(?:\s+|$)|\n+")
+
+    for match in boundary_pattern.finditer(text):
+        punctuation = match.group(0).lstrip()
+        if punctuation.startswith("."):
+            word_match = re.search(r"([A-Za-z]+)$", text[chunk_start : match.start()])
+            word = word_match.group(1).lower() if word_match else ""
+            if len(word) == 1 or word in _COMMON_ABBREVIATIONS:
+                continue
+
+        chunk = text[chunk_start : match.end()].strip()
+        if chunk:
+            chunks.append(chunk)
+        chunk_start = match.end()
+
+    return tuple(chunks), text[chunk_start:]
+
+
+def language_instruction(locale: str) -> str:
+    if locale not in LANGUAGE_DETAILS:
+        raise VoiceDemoError(f"Unsupported detected language: {locale or 'unknown'}")
+
+    language, writing_style = LANGUAGE_DETAILS[locale]
+    return f"""You are a multilingual voice assistant with access to current web search.
+
+Required response language: {language}
+Required response locale: {locale}
+
+Rules:
+1. Decide whether web search is needed; do not search automatically for every turn.
+2. Use web search whenever the answer depends on current or changeable information, including news, politics, Saudi laws or regulations, government services, public office holders, weather, prices, exchange rates, schedules, product availability, travel information, or anything described as latest, current, recent, today, or now.
+3. Skip web search for greetings, casual conversation, translation, rewriting, clarification, and questions that can be answered entirely from the temporary conversation history, unless they also require current information.
+4. For Saudi topics, prefer authoritative Saudi government and reputable Saudi sources. For other public facts, prefer authoritative primary sources and mention uncertainty if reliable sources conflict.
+5. Answer entirely in {language}, using {writing_style}. If the user explicitly requested this language, follow that request even when their question was spoken in another language.
+6. Respond like a natural conversational assistant: answer the actual question directly, without sounding like a report or customer-service script.
+7. Do not add unsolicited suggestions, follow-up offers, menus, next steps, or endings such as "if you want, I can also...". Stop once the question is answered.
+8. If the request is incomplete or genuinely ambiguous, ask one brief natural clarification question only. Do not provide a list of possible interpretations unless the user asks for one.
+9. Match the amount of detail the user requests. For a simple question, a short direct answer is normally enough; retain useful detail when the question needs it.
+10. Do not put URLs, citation numbers, Markdown, or source names in the answer text.
+11. If current information is required but reliable information cannot be found, say so clearly.
+"""
+
+
+def web_search_tool(settings: Settings) -> dict[str, Any]:
+    location: dict[str, str] = {"type": "approximate"}
+    optional_fields = {
+        "country": settings.search_country,
+        "city": settings.search_city,
+        "region": settings.search_region,
+        "timezone": settings.search_timezone,
+    }
+    location.update({key: value for key, value in optional_fields.items() if value})
+    return {
+        "type": "web_search",
+        "search_context_size": "low",
+        "user_location": location,
+    }
+
+
+def conversation_input(
+    transcript: str,
+    history: Sequence[ConversationTurn] = (),
+) -> str | list[dict[str, str]]:
+    """Build Responses API input while preserving each turn's original role."""
+    if not history:
+        return transcript
+
+    messages: list[dict[str, str]] = []
+    for turn in history:
+        messages.append({"role": "user", "content": turn.user_text})
+        messages.append({"role": "assistant", "content": turn.assistant_text})
+    messages.append({"role": "user", "content": transcript})
+    return messages
+
+
+def openai_realtime_transcription_url(settings: Settings) -> str:
+    base_url = settings.openai_realtime_url.strip().rstrip("?")
+    separator = "&" if "?" in base_url else "?"
+    return f"{base_url}{separator}{urlencode({'model': settings.openai_transcription_model})}"
+
+
+def azure_realtime_transcription_url(settings: Settings) -> str:
+    """Build the Azure OpenAI GA transcription WebSocket URL."""
+    endpoint = settings.azure_transcription_endpoint.strip()
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in {"https", "wss"} or not parsed.netloc:
+        raise VoiceDemoError(
+            "AZURE_TRANSCRIPTION_ENDPOINT must be a valid https:// Azure resource endpoint."
+        )
+    return (
+        f"wss://{parsed.netloc}/openai/v1/realtime?"
+        f"{urlencode({'intent': 'transcription'})}"
+    )
+
+
+def realtime_transcription_url(settings: Settings) -> str:
+    if settings.transcription_provider == "azure_openai":
+        return azure_realtime_transcription_url(settings)
+    return openai_realtime_transcription_url(settings)
+
+
+def realtime_transcription_headers(settings: Settings) -> list[str]:
+    if settings.transcription_provider == "azure_openai":
+        return [f"api-key: {settings.azure_transcription_api_key}"]
+    headers = [f"Authorization: Bearer {settings.openai_api_key}"]
+    if settings.openai_safety_identifier:
+        headers.append(
+            "OpenAI-Safety-Identifier: " f"{settings.openai_safety_identifier}"
+        )
+    return headers
+
+
+def openai_transcription_session_update(settings: Settings) -> dict[str, Any]:
+    model = (
+        settings.azure_transcription_deployment
+        if settings.transcription_provider == "azure_openai"
+        else settings.openai_transcription_model
+    )
+    transcription: dict[str, Any] = {
+        "model": model,
+        "languages": list(OPENAI_TRANSCRIPTION_LANGUAGES),
+        "delay": settings.openai_transcription_delay,
+    }
+    if settings.openai_transcription_prompt:
+        transcription["prompt"] = settings.openai_transcription_prompt
+    if settings.openai_transcription_keywords:
+        transcription["keywords"] = list(settings.openai_transcription_keywords)
+
+    return {
+        "type": "session.update",
+        "session": {
+            "type": "transcription",
+            "audio": {
+                "input": {
+                    "format": {
+                        "type": "audio/pcm",
+                        "rate": OPENAI_AUDIO_SAMPLE_RATE,
+                    },
+                    "transcription": transcription,
+                    # Local VAD controls upload and explicitly commits each turn.
+                    "turn_detection": None,
+                }
+            },
+        },
+    }
+
+
+class SpeechService:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        try:
+            import azure.cognitiveservices.speech as speechsdk
+        except ImportError as exc:
+            raise VoiceDemoError(
+                "Azure Speech SDK is not installed. Run: python -m pip install -r requirements.txt"
+            ) from exc
+        self.speechsdk = speechsdk
+
+    def _speech_config(self) -> Any:
+        if self.settings.speech_endpoint:
+            config = self.speechsdk.SpeechConfig(
+                subscription=self.settings.speech_key,
+                endpoint=self.settings.speech_endpoint,
+            )
+        else:
+            config = self.speechsdk.SpeechConfig(
+                subscription=self.settings.speech_key,
+                region=self.settings.speech_region,
+            )
+        return config
+
+    def create_recognizer(self) -> Any:
+        speechsdk = self.speechsdk
+        speech_config = self._speech_config()
+        speech_config.set_property(
+            property_id=speechsdk.PropertyId.SpeechServiceConnection_LanguageIdMode,
+            value="AtStart",
+        )
+        language_config = speechsdk.languageconfig.AutoDetectSourceLanguageConfig(
+            languages=list(SUPPORTED_LANGUAGES)
+        )
+        audio_config = speechsdk.audio.AudioConfig(use_default_microphone=True)
+        return speechsdk.SpeechRecognizer(
+            speech_config=speech_config,
+            auto_detect_source_language_config=language_config,
+            audio_config=audio_config,
+        )
+
+    def recognize_once(self) -> tuple[str, str]:
+        speechsdk = self.speechsdk
+        recognizer = self.create_recognizer()
+
+        result = recognizer.recognize_once()
+        if result.reason == speechsdk.ResultReason.RecognizedSpeech:
+            detected = speechsdk.AutoDetectSourceLanguageResult(result).language
+            if detected not in SUPPORTED_LANGUAGES:
+                raise VoiceDemoError(
+                    f"Azure detected an unsupported language ({detected or 'unknown'}). "
+                    "Please speak Arabic, English, or Malayalam."
+                )
+            if not result.text.strip():
+                raise VoiceDemoError("Azure recognized an empty utterance. Please try again.")
+            return result.text.strip(), detected
+
+        if result.reason == speechsdk.ResultReason.NoMatch:
+            raise VoiceDemoError("No speech was recognized. Please try again and speak clearly.")
+
+        if result.reason == speechsdk.ResultReason.Canceled:
+            details = speechsdk.CancellationDetails(result)
+            message = f"Speech recognition was canceled: {details.reason}"
+            error_details = getattr(details, "error_details", "")
+            if error_details:
+                message += f" ({error_details})"
+            raise VoiceDemoError(message)
+
+        raise VoiceDemoError(f"Unexpected speech recognition result: {result.reason}")
+
+    def create_synthesizer(self, locale: str) -> Any:
+        if locale not in VOICE_BY_LANGUAGE:
+            raise VoiceDemoError(f"No voice is configured for {locale}.")
+
+        speech_config = self._speech_config()
+        speech_config.speech_synthesis_voice_name = VOICE_BY_LANGUAGE[locale]
+        return self.speechsdk.SpeechSynthesizer(speech_config=speech_config)
+
+    def speak_with_synthesizer(self, synthesizer: Any, text: str) -> None:
+        if not text:
+            return
+
+        speechsdk = self.speechsdk
+        result = synthesizer.speak_text_async(text).get()
+
+        if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
+            return
+        if result.reason == speechsdk.ResultReason.Canceled:
+            details = getattr(result, "cancellation_details", None)
+            error_details = getattr(details, "error_details", "") if details else ""
+            message = "Speech synthesis was canceled"
+            if error_details:
+                message += f": {error_details}"
+            raise VoiceDemoError(message)
+        raise VoiceDemoError(f"Unexpected speech synthesis result: {result.reason}")
+
+    def speak(self, text: str, locale: str) -> None:
+        if not text:
+            raise VoiceDemoError("The generated answer was empty, so there is nothing to speak.")
+        synthesizer = self.create_synthesizer(locale)
+        self.speak_with_synthesizer(synthesizer, text)
+
+
+class ContinuousRecognitionSession:
+    """Reuse one recognizer and expose completed utterances through a queue."""
+
+    provider_name = "Azure Speech"
+
+    def __init__(self, speech_service: SpeechService):
+        self.speech_service = speech_service
+        self.speechsdk = speech_service.speechsdk
+        self.recognizer = speech_service.create_recognizer()
+        self._results: queue.Queue[RecognizedUtterance | BaseException] = queue.Queue()
+        self._accept_results = threading.Event()
+        self._running = False
+        self._closed = False
+        self._timing_lock = threading.Lock()
+        self._listening_started_at: float | None = None
+        self._speech_started_at: float | None = None
+        self._speech_ended_at: float | None = None
+
+        self.recognizer.recognized.connect(self._on_recognized)
+        self.recognizer.canceled.connect(self._on_canceled)
+        self.recognizer.speech_start_detected.connect(self._on_speech_start_detected)
+        self.recognizer.speech_end_detected.connect(self._on_speech_end_detected)
+
+    def _on_speech_start_detected(self, _event: Any) -> None:
+        if not self._accept_results.is_set():
+            return
+        with self._timing_lock:
+            self._speech_started_at = time.perf_counter()
+            self._speech_ended_at = None
+
+    def _on_speech_end_detected(self, _event: Any) -> None:
+        if not self._accept_results.is_set():
+            return
+        with self._timing_lock:
+            self._speech_ended_at = time.perf_counter()
+
+    def _on_recognized(self, event: Any) -> None:
+        if not self._accept_results.is_set():
+            return
+
+        result = event.result
+        if result.reason != self.speechsdk.ResultReason.RecognizedSpeech:
+            return
+
+        transcript = (result.text or "").strip()
+        if not transcript:
+            return
+
+        detected = self.speechsdk.AutoDetectSourceLanguageResult(result).language
+        if detected not in SUPPORTED_LANGUAGES:
+            self._results.put(
+                VoiceDemoError(
+                    f"Azure detected an unsupported language ({detected or 'unknown'}). "
+                    "Please use one of the configured languages."
+                )
+            )
+            return
+
+        transcript_received_at = time.perf_counter()
+        with self._timing_lock:
+            timing = RecognitionTiming(
+                listening_started_at=self._listening_started_at,
+                speech_started_at=self._speech_started_at,
+                speech_ended_at=self._speech_ended_at,
+                transcript_received_at=transcript_received_at,
+            )
+        self._results.put(
+            RecognizedUtterance(
+                transcript=transcript,
+                locale=detected,
+                timing=timing,
+            )
+        )
+
+    def _on_canceled(self, event: Any) -> None:
+        if not self._accept_results.is_set():
+            return
+
+        details = self.speechsdk.CancellationDetails(event.result)
+        message = f"Speech recognition was canceled: {details.reason}"
+        error_details = getattr(details, "error_details", "")
+        if error_details:
+            message += f" ({error_details})"
+        self._results.put(VoiceDemoError(message))
+
+    def _discard_pending(self) -> None:
+        while True:
+            try:
+                self._results.get_nowait()
+            except queue.Empty:
+                return
+
+    def start(self) -> None:
+        if self._closed:
+            raise VoiceDemoError("Cannot restart a closed speech recognition session.")
+        if self._running:
+            return
+
+        self._discard_pending()
+        with self._timing_lock:
+            self._listening_started_at = time.perf_counter()
+            self._speech_started_at = None
+            self._speech_ended_at = None
+        self._accept_results.set()
+        try:
+            self.recognizer.start_continuous_recognition_async().get()
+            self._running = True
+        except BaseException:
+            self._accept_results.clear()
+            raise
+
+    def pause(self) -> None:
+        self._accept_results.clear()
+        if self._running:
+            try:
+                self.recognizer.stop_continuous_recognition_async().get()
+            finally:
+                self._running = False
+        self._discard_pending()
+
+    def next_utterance(self, *, timeout: float = 0.1) -> RecognizedUtterance | None:
+        try:
+            item = self._results.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if isinstance(item, BaseException):
+            if isinstance(item, VoiceDemoError):
+                raise item
+            raise VoiceDemoError(f"Continuous speech recognition failed: {item}") from item
+        return item
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        try:
+            self.pause()
+        finally:
+            self._closed = True
+
+
+class OpenAILiveRecognitionSession:
+    """Stream speech-gated microphone audio to GPT Live Transcribe."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        websocket_module: Any = None,
+        sounddevice_module: Any = None,
+    ):
+        self.settings = settings
+        if settings.transcription_provider == "azure_openai":
+            missing = [
+                name
+                for name, value in (
+                    ("AZURE_TRANSCRIPTION_API_KEY", settings.azure_transcription_api_key),
+                    ("AZURE_TRANSCRIPTION_ENDPOINT", settings.azure_transcription_endpoint),
+                    (
+                        "AZURE_TRANSCRIPTION_DEPLOYMENT",
+                        settings.azure_transcription_deployment,
+                    ),
+                )
+                if not value
+            ]
+            if missing:
+                raise VoiceDemoError(
+                    "Missing Azure GPT Live setting(s): " + ", ".join(missing)
+                )
+            self.provider_name = (
+                f"Azure OpenAI {settings.azure_transcription_deployment}"
+            )
+        elif settings.transcription_provider == "openai":
+            if not settings.openai_api_key:
+                raise VoiceDemoError(
+                    "OPENAI_API_KEY is not configured for gpt-live-transcribe."
+                )
+            self.provider_name = f"OpenAI {settings.openai_transcription_model}"
+        else:
+            raise VoiceDemoError(
+                "GPT Live requires TRANSCRIPTION_PROVIDER=azure_openai or openai."
+            )
+
+        if websocket_module is None:
+            try:
+                import websocket as websocket_module
+            except ImportError as exc:
+                raise VoiceDemoError(
+                    "websocket-client is not installed. Run: "
+                    "python -m pip install -r requirements.txt"
+                ) from exc
+        if sounddevice_module is None:
+            try:
+                import sounddevice as sounddevice_module
+            except ImportError as exc:
+                raise VoiceDemoError(
+                    "sounddevice is not installed. Run: "
+                    "python -m pip install -r requirements.txt"
+                ) from exc
+
+        self.websocket_module = websocket_module
+        self.sounddevice_module = sounddevice_module
+        self._results: queue.Queue[RecognizedUtterance | BaseException] = queue.Queue()
+        self._accept_audio = threading.Event()
+        self._closing = threading.Event()
+        self._session_ready = threading.Event()
+        self._turn_complete = threading.Event()
+        self._send_lock = threading.Lock()
+        self._timing_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._gate = LocalSpeechGate(
+            rms_threshold=settings.local_vad_rms_threshold,
+            silence_ms=settings.local_vad_silence_ms,
+        )
+        self._ws: Any = None
+        self._receiver_thread: threading.Thread | None = None
+        self._capture_thread: threading.Thread | None = None
+        self._running = False
+        self._closed = False
+        self._awaiting_completion = False
+        self._startup_error: BaseException | None = None
+        self._partials: dict[str, list[str]] = {}
+        self._listening_started_at: float | None = None
+        self._speech_started_at: float | None = None
+        self._speech_ended_at: float | None = None
+
+    def _record_error(self, error: BaseException) -> None:
+        if self._closing.is_set():
+            return
+        if not isinstance(error, VoiceDemoError):
+            error = VoiceDemoError(f"GPT Live transcription failed: {error}")
+        with self._state_lock:
+            if not self._session_ready.is_set():
+                self._startup_error = error
+        self._session_ready.set()
+        self._results.put(error)
+
+    def _send_event(self, event: dict[str, Any]) -> None:
+        if self._ws is None:
+            raise VoiceDemoError("GPT Live transcription is not connected.")
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        with self._send_lock:
+            self._ws.send(payload)
+
+    def _connect(self) -> None:
+        if self._ws is not None:
+            return
+
+        headers = realtime_transcription_headers(self.settings)
+
+        try:
+            self._ws = self.websocket_module.create_connection(
+                realtime_transcription_url(self.settings),
+                header=headers,
+                timeout=10,
+                enable_multithread=True,
+            )
+            settimeout = getattr(self._ws, "settimeout", None)
+            if settimeout:
+                settimeout(1.0)
+            self._receiver_thread = threading.Thread(
+                target=self._receive_events,
+                name="gpt-live-transcription-events",
+                daemon=True,
+            )
+            self._receiver_thread.start()
+            self._send_event(openai_transcription_session_update(self.settings))
+        except BaseException as exc:
+            websocket = self._ws
+            self._ws = None
+            if websocket is not None:
+                try:
+                    websocket.close()
+                except BaseException:
+                    pass
+            raise VoiceDemoError(f"Could not connect to GPT Live transcription: {exc}") from exc
+
+        if not self._session_ready.wait(timeout=10):
+            raise VoiceDemoError(
+                "GPT Live transcription did not confirm the session within 10 seconds."
+            )
+        if self._startup_error is not None:
+            raise self._startup_error
+
+    def _receive_events(self) -> None:
+        timeout_error = getattr(
+            self.websocket_module, "WebSocketTimeoutException", TimeoutError
+        )
+        try:
+            while not self._closing.is_set():
+                try:
+                    raw_event = self._ws.recv()
+                except timeout_error:
+                    continue
+                if raw_event in {None, ""}:
+                    if self._closing.is_set():
+                        return
+                    raise VoiceDemoError("GPT Live closed the transcription connection.")
+                if isinstance(raw_event, bytes):
+                    raw_event = raw_event.decode("utf-8")
+                self._handle_server_event(json.loads(raw_event))
+        except BaseException as exc:
+            self._record_error(exc)
+
+    def _handle_server_event(self, event: dict[str, Any]) -> None:
+        event_type = str(event.get("type", ""))
+        if event_type == "session.updated":
+            self._session_ready.set()
+            return
+
+        if event_type == "error":
+            details = event.get("error") or {}
+            message = details.get("message") or "Unknown Realtime API error"
+            code = details.get("code")
+            if code:
+                message = f"{message} ({code})"
+            self._record_error(VoiceDemoError(f"GPT Live transcription error: {message}"))
+            return
+
+        if not self._accept_audio.is_set():
+            return
+
+        if event_type == "conversation.item.input_audio_transcription.delta":
+            item_id = str(event.get("item_id") or "current")
+            delta = str(event.get("delta") or "")
+            if delta:
+                self._partials.setdefault(item_id, []).append(delta)
+            return
+
+        if event_type != "conversation.item.input_audio_transcription.completed":
+            return
+
+        item_id = str(event.get("item_id") or "current")
+        transcript = str(event.get("transcript") or "").strip()
+        if not transcript:
+            transcript = "".join(self._partials.get(item_id, [])).strip()
+        self._partials.pop(item_id, None)
+
+        with self._state_lock:
+            if not self._awaiting_completion:
+                return
+            self._awaiting_completion = False
+        self._turn_complete.set()
+
+        if not transcript:
+            self._results.put(
+                VoiceDemoError(
+                    "GPT Live returned an empty transcript. Please try again clearly."
+                )
+            )
+            return
+
+        transcript_received_at = time.perf_counter()
+        with self._timing_lock:
+            timing = RecognitionTiming(
+                listening_started_at=self._listening_started_at,
+                speech_started_at=self._speech_started_at,
+                speech_ended_at=self._speech_ended_at,
+                transcript_received_at=transcript_received_at,
+            )
+        self._results.put(
+            RecognizedUtterance(
+                transcript=transcript,
+                locale=detect_transcript_locale(transcript),
+                timing=timing,
+            )
+        )
+
+    def _append_audio(self, audio: bytes) -> None:
+        if not audio:
+            return
+        self._send_event(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(audio).decode("ascii"),
+            }
+        )
+
+    def _capture_audio(self) -> None:
+        blocksize = OPENAI_AUDIO_SAMPLE_RATE * OPENAI_AUDIO_FRAME_MS // 1000
+        stream: Any = None
+        try:
+            stream = self.sounddevice_module.RawInputStream(
+                samplerate=OPENAI_AUDIO_SAMPLE_RATE,
+                blocksize=blocksize,
+                channels=1,
+                dtype="int16",
+            )
+            stream.start()
+            while self._accept_audio.is_set() and not self._closing.is_set():
+                frame, _overflowed = stream.read(blocksize)
+                if not self._accept_audio.is_set() or self._turn_complete.is_set():
+                    continue
+                with self._state_lock:
+                    if self._awaiting_completion:
+                        continue
+
+                output = self._gate.process(bytes(frame), now=time.perf_counter())
+                if output.speech_started_at is not None:
+                    with self._timing_lock:
+                        self._speech_started_at = output.speech_started_at
+                        self._speech_ended_at = None
+                self._append_audio(output.audio)
+
+                if output.speech_ended_at is not None:
+                    with self._timing_lock:
+                        self._speech_ended_at = output.speech_ended_at
+                if output.clear:
+                    self._send_event({"type": "input_audio_buffer.clear"})
+                    with self._timing_lock:
+                        self._speech_started_at = None
+                        self._speech_ended_at = None
+                elif output.commit:
+                    with self._state_lock:
+                        self._awaiting_completion = True
+                    self._send_event({"type": "input_audio_buffer.commit"})
+        except BaseException as exc:
+            self._record_error(exc)
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop()
+                except BaseException:
+                    pass
+                try:
+                    stream.close()
+                except BaseException:
+                    pass
+
+    def _discard_pending(self) -> None:
+        while True:
+            try:
+                self._results.get_nowait()
+            except queue.Empty:
+                return
+
+    def start(self) -> None:
+        if self._closed:
+            raise VoiceDemoError("Cannot restart a closed GPT Live session.")
+        if self._running:
+            return
+
+        self._connect()
+        self._discard_pending()
+        self._gate.reset()
+        self._turn_complete.clear()
+        with self._state_lock:
+            self._awaiting_completion = False
+        with self._timing_lock:
+            self._listening_started_at = time.perf_counter()
+            self._speech_started_at = None
+            self._speech_ended_at = None
+        self._accept_audio.set()
+        self._running = True
+        self._capture_thread = threading.Thread(
+            target=self._capture_audio,
+            name="gpt-live-microphone",
+            daemon=True,
+        )
+        self._capture_thread.start()
+
+    def pause(self) -> None:
+        self._accept_audio.clear()
+        capture_thread = self._capture_thread
+        if capture_thread is not None and capture_thread is not threading.current_thread():
+            capture_thread.join(timeout=2)
+        self._capture_thread = None
+        self._running = False
+        self._gate.reset()
+        self._discard_pending()
+
+    def next_utterance(self, *, timeout: float = 0.1) -> RecognizedUtterance | None:
+        try:
+            item = self._results.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if isinstance(item, BaseException):
+            if isinstance(item, VoiceDemoError):
+                raise item
+            raise VoiceDemoError(f"GPT Live transcription failed: {item}") from item
+        return item
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._closing.set()
+        self._accept_audio.clear()
+        capture_thread = self._capture_thread
+        if capture_thread is not None and capture_thread is not threading.current_thread():
+            capture_thread.join(timeout=2)
+        self._capture_thread = None
+        websocket = self._ws
+        self._ws = None
+        if websocket is not None:
+            try:
+                websocket.close()
+            except BaseException:
+                pass
+        receiver_thread = self._receiver_thread
+        if receiver_thread is not None and receiver_thread is not threading.current_thread():
+            receiver_thread.join(timeout=2)
+        self._receiver_thread = None
+        self._running = False
+
+
+class ResilientRecognitionSession:
+    """Use GPT Live first, then switch permanently to Azure after a failure."""
+
+    def __init__(
+        self,
+        primary: Any,
+        fallback_factory: Callable[[], Any],
+        *,
+        notify: Callable[[str], None] | None = None,
+    ):
+        self._primary = primary
+        self._fallback_factory = fallback_factory
+        self._active = primary
+        self._using_fallback = False
+        self._notify = notify or (lambda message: print(message, file=sys.stderr))
+
+    @property
+    def provider_name(self) -> str:
+        return getattr(self._active, "provider_name", "Azure Speech")
+
+    def _switch_to_fallback(self, error: BaseException, *, start: bool) -> None:
+        if self._using_fallback:
+            raise error
+        try:
+            self._primary.close()
+        except BaseException:
+            pass
+        self._active = self._fallback_factory()
+        self._using_fallback = True
+        self._notify(
+            f"\nGPT Live is unavailable ({error}). Switching this session to Azure STT."
+        )
+        if start:
+            self._active.start()
+
+    def start(self) -> None:
+        try:
+            self._active.start()
+        except BaseException as exc:
+            self._switch_to_fallback(exc, start=True)
+
+    def pause(self) -> None:
+        try:
+            self._active.pause()
+        except BaseException as exc:
+            self._switch_to_fallback(exc, start=False)
+
+    def next_utterance(self, *, timeout: float = 0.1) -> RecognizedUtterance | None:
+        try:
+            return self._active.next_utterance(timeout=timeout)
+        except BaseException as exc:
+            self._switch_to_fallback(exc, start=True)
+            return None
+
+    def close(self) -> None:
+        self._active.close()
+
+
+def create_recognition_session(settings: Settings, speech: SpeechService) -> Any:
+    provider = settings.transcription_provider
+    if provider in {"azure", "azure_speech"}:
+        recognition = ContinuousRecognitionSession(speech)
+        recognition.provider_name = "Azure Speech"
+        return recognition
+    if provider not in {"azure_openai", "openai"}:
+        raise VoiceDemoError(
+            "TRANSCRIPTION_PROVIDER must be 'azure_openai', 'openai', or 'azure_speech'."
+        )
+
+    if provider == "azure_openai":
+        missing = [
+            name
+            for name, value in (
+                ("AZURE_TRANSCRIPTION_API_KEY", settings.azure_transcription_api_key),
+                ("AZURE_TRANSCRIPTION_ENDPOINT", settings.azure_transcription_endpoint),
+                (
+                    "AZURE_TRANSCRIPTION_DEPLOYMENT",
+                    settings.azure_transcription_deployment,
+                ),
+            )
+            if not value
+        ]
+    else:
+        missing = [] if settings.openai_api_key else ["OPENAI_API_KEY"]
+
+    if missing:
+        print(
+            "\nGPT Live is not fully configured (missing "
+            + ", ".join(missing)
+            + "); using Azure Speech STT.",
+            file=sys.stderr,
+        )
+        recognition = ContinuousRecognitionSession(speech)
+        recognition.provider_name = "Azure Speech fallback"
+        return recognition
+
+    try:
+        primary = OpenAILiveRecognitionSession(settings)
+    except VoiceDemoError as exc:
+        print(
+            f"\nCould not initialize GPT Live ({exc}); using Azure STT.",
+            file=sys.stderr,
+        )
+        recognition = ContinuousRecognitionSession(speech)
+        recognition.provider_name = "Azure Speech fallback"
+        return recognition
+
+    return ResilientRecognitionSession(
+        primary,
+        lambda: ContinuousRecognitionSession(speech),
+    )
+
+
+class StreamingSpeechPlayer:
+    """Speak completed sentence chunks in order on a background thread."""
+
+    _STOP = object()
+
+    def __init__(self, speech_service: SpeechService, locale: str):
+        self.speech_service = speech_service
+        self.locale = locale
+        self._queue: queue.Queue[Any] = queue.Queue()
+        self._cancelled = threading.Event()
+        self._closed = False
+        self._error: BaseException | None = None
+        self._timing_lock = threading.Lock()
+        self._first_chunk_queued_at: float | None = None
+        self._first_audio_at: float | None = None
+        self._completed_at: float | None = None
+        self._thread = threading.Thread(
+            target=self._run,
+            name="azure-streaming-tts",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def submit(self, text: str) -> None:
+        if self._closed:
+            raise VoiceDemoError("Cannot queue speech after the stream has closed.")
+        if text and not self._cancelled.is_set():
+            with self._timing_lock:
+                if self._first_chunk_queued_at is None:
+                    self._first_chunk_queued_at = time.perf_counter()
+            self._queue.put(text)
+
+    @property
+    def first_chunk_queued_at(self) -> float | None:
+        with self._timing_lock:
+            return self._first_chunk_queued_at
+
+    @property
+    def first_audio_at(self) -> float | None:
+        with self._timing_lock:
+            return self._first_audio_at
+
+    @property
+    def completed_at(self) -> float | None:
+        with self._timing_lock:
+            return self._completed_at
+
+    def _mark_first_audio(self, _event: Any = None) -> None:
+        with self._timing_lock:
+            if self._first_audio_at is None:
+                self._first_audio_at = time.perf_counter()
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._queue.put(self._STOP)
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+        self.close()
+
+    def wait(self) -> None:
+        self.close()
+        self._thread.join()
+        if self._error:
+            if isinstance(self._error, VoiceDemoError):
+                raise self._error
+            raise VoiceDemoError(f"Streaming speech failed: {self._error}") from self._error
+
+    def _run(self) -> None:
+        try:
+            synthesizer = self.speech_service.create_synthesizer(self.locale)
+            synthesizing_signal = getattr(synthesizer, "synthesizing", None)
+            audio_signal_connected = synthesizing_signal is not None
+            if audio_signal_connected:
+                synthesizing_signal.connect(self._mark_first_audio)
+            while True:
+                item = self._queue.get()
+                if item is self._STOP:
+                    return
+                if not self._cancelled.is_set():
+                    # The real Azure SDK supplies a `synthesizing` signal. This
+                    # fallback keeps alternate service implementations measurable.
+                    if not audio_signal_connected:
+                        self._mark_first_audio()
+                    self.speech_service.speak_with_synthesizer(synthesizer, item)
+        except BaseException as exc:
+            self._error = exc
+        finally:
+            with self._timing_lock:
+                self._completed_at = time.perf_counter()
+
+
+class WebGroundedAssistant:
+    def __init__(self, settings: Settings, client: Any = None):
+        self.settings = settings
+        if client is None:
+            try:
+                from openai import OpenAI
+            except ImportError as exc:
+                raise VoiceDemoError(
+                    "OpenAI SDK is not installed. Run: python -m pip install -r requirements.txt"
+                ) from exc
+            client = OpenAI(
+                api_key=settings.azure_openai_api_key,
+                base_url=azure_openai_base_url(settings.azure_openai_endpoint),
+            )
+        self.client = client
+
+    def _response_parameters(
+        self,
+        transcript: str,
+        locale: str,
+        history: Sequence[ConversationTurn] = (),
+    ) -> dict[str, Any]:
+        return {
+            "model": self.settings.azure_openai_deployment,
+            "reasoning": {"effort": "low"},
+            "instructions": language_instruction(locale),
+            "tools": [web_search_tool(self.settings)],
+            "tool_choice": "auto",
+            "include": ["web_search_call.action.sources"],
+            "max_output_tokens": 1200,
+            "input": conversation_input(transcript, history),
+        }
+
+    def _create_response(
+        self,
+        transcript: str,
+        locale: str,
+        history: Sequence[ConversationTurn] = (),
+    ) -> Any:
+        return self.client.responses.create(
+            **self._response_parameters(transcript, locale, history)
+        )
+
+    def answer(
+        self,
+        transcript: str,
+        locale: str,
+        *,
+        history: Sequence[ConversationTurn] = (),
+    ) -> AssistantReply:
+        response = self._create_response(transcript, locale, history)
+        searched = response_used_web_search(response)
+
+        display_text = (_value(response, "output_text", "") or "").strip()
+        if not display_text:
+            raise VoiceDemoError("Azure OpenAI returned an empty answer.")
+
+        spoken_text = clean_for_speech(display_text, citation_spans(response))
+        if not spoken_text:
+            raise VoiceDemoError("The answer contained no speakable text after citation cleanup.")
+
+        return AssistantReply(
+            display_text=display_text,
+            spoken_text=spoken_text,
+            sources=extract_sources(response),
+            web_search_used=searched,
+        )
+
+    def answer_stream(
+        self,
+        transcript: str,
+        locale: str,
+        *,
+        history: Sequence[ConversationTurn] = (),
+        on_text_delta: Callable[[str], None] | None = None,
+        on_spoken_chunk: Callable[[str], None] | None = None,
+        on_stream_event: Callable[[str], None] | None = None,
+    ) -> AssistantReply:
+        """Stream display text and emit cleaned, complete sentences for TTS."""
+        streamed_parts: list[str] = []
+        speech_buffer = ""
+
+        with self.client.responses.stream(
+            **self._response_parameters(transcript, locale, history)
+        ) as stream:
+            for event in stream:
+                event_type = _value(event, "type", "") or ""
+                if on_stream_event:
+                    on_stream_event(event_type)
+                if event_type != "response.output_text.delta":
+                    continue
+                delta = _value(event, "delta", "") or ""
+                if not delta:
+                    continue
+
+                streamed_parts.append(delta)
+                if on_text_delta:
+                    on_text_delta(delta)
+
+                speech_buffer += delta
+                complete_chunks, speech_buffer = pop_complete_sentences(speech_buffer)
+                if on_spoken_chunk:
+                    for chunk in complete_chunks:
+                        cleaned = clean_for_speech(chunk)
+                        if cleaned:
+                            on_spoken_chunk(cleaned)
+
+            # Azure can currently return valid web-search objects that are newer
+            # than the OpenAI SDK's local Pydantic union. The response completes
+            # correctly, so hide only that known serializer compatibility noise.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"Pydantic serializer warnings:",
+                    category=UserWarning,
+                )
+                response = stream.get_final_response()
+
+        display_text = (_value(response, "output_text", "") or "").strip()
+        if not display_text:
+            display_text = "".join(streamed_parts).strip()
+        if not display_text:
+            raise VoiceDemoError("Azure OpenAI returned an empty answer.")
+
+        if on_text_delta and not streamed_parts:
+            on_text_delta(display_text)
+
+        if on_spoken_chunk and speech_buffer.strip():
+            final_chunk = clean_for_speech(speech_buffer)
+            if final_chunk:
+                on_spoken_chunk(final_chunk)
+
+        spoken_text = clean_for_speech(display_text, citation_spans(response))
+        if not spoken_text:
+            raise VoiceDemoError("The answer contained no speakable text after citation cleanup.")
+
+        return AssistantReply(
+            display_text=display_text,
+            spoken_text=spoken_text,
+            sources=extract_sources(response),
+            web_search_used=response_used_web_search(response),
+        )
+
+
+def _configure_console() -> None:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+        except (AttributeError, OSError):
+            pass
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            try:
+                reconfigure(encoding="utf-8")
+            except (ValueError, OSError):
+                pass
+
+
+def _print_sources(sources: Sequence[Source]) -> None:
+    print("\nSources:")
+    if not sources:
+        print("  No source URLs were returned.")
+        return
+    for number, source in enumerate(sources, start=1):
+        print(f"  {number}. {source.title}")
+        print(f"     {source.url}")
+
+
+def _elapsed_seconds(start: float | None, end: float | None) -> float | None:
+    if start is None or end is None or end < start:
+        return None
+    return end - start
+
+
+def _print_turn_timing(
+    recognition: RecognitionTiming,
+    *,
+    request_started_at: float,
+    web_search_started_at: float | None,
+    web_search_completed_at: float | None,
+    first_text_at: float | None,
+    first_speech_chunk_at: float | None,
+    first_audio_at: float | None,
+    model_completed_at: float,
+    speech_completed_at: float | None,
+) -> None:
+    """Print monotonic per-stage timings without adding work to the hot path."""
+    transcript_at = recognition.transcript_received_at
+    measurements = (
+        (
+            "Speech duration",
+            _elapsed_seconds(recognition.speech_started_at, recognition.speech_ended_at),
+        ),
+        (
+            "STT finalization after speech ended",
+            _elapsed_seconds(recognition.speech_ended_at, transcript_at),
+        ),
+        (
+            "Request setup after transcript",
+            _elapsed_seconds(transcript_at, request_started_at),
+        ),
+        (
+            "Web search",
+            _elapsed_seconds(web_search_started_at, web_search_completed_at),
+        ),
+        ("First streamed text", _elapsed_seconds(transcript_at, first_text_at)),
+        (
+            "First complete speech chunk queued",
+            _elapsed_seconds(transcript_at, first_speech_chunk_at),
+        ),
+        ("First TTS audio", _elapsed_seconds(transcript_at, first_audio_at)),
+        ("Model stream completed", _elapsed_seconds(transcript_at, model_completed_at)),
+        ("Speech playback completed", _elapsed_seconds(transcript_at, speech_completed_at)),
+        (
+            "Total after you stopped speaking",
+            _elapsed_seconds(recognition.speech_ended_at, speech_completed_at),
+        ),
+    )
+
+    print("\nTiming:")
+    for label, duration in measurements:
+        if duration is not None:
+            suffix = "" if label in {"Speech duration", "Web search"} else " after transcript"
+            if label in {
+                "STT finalization after speech ended",
+                "Request setup after transcript",
+                "Total after you stopped speaking",
+            }:
+                suffix = ""
+            print(f"  {label}: {duration:.2f}s{suffix}")
+
+
+def _session_stop_requested() -> bool:
+    """Read a Windows console Q key without blocking continuous recognition."""
+    if os.name != "nt":
+        return False
+
+    try:
+        import msvcrt
+
+        if not msvcrt.kbhit():
+            return False
+        key = msvcrt.getwch()
+        if key in {"\x00", "\xe0"}:
+            if msvcrt.kbhit():
+                msvcrt.getwch()
+            return False
+        if key.lower() != "q":
+            return False
+
+        # Discard a trailing Enter when the user types Q and then presses Enter.
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+        return True
+    except (ImportError, OSError):
+        return False
+
+
+def _answer_session_turn(
+    *,
+    speech: SpeechService,
+    assistant: WebGroundedAssistant,
+    memory: SessionMemory,
+    utterance: RecognizedUtterance,
+) -> None:
+    transcript = utterance.transcript
+    detected_locale = utterance.locale
+    locale = response_locale_for_request(transcript, detected_locale)
+    detected_language_name = LANGUAGE_DETAILS[detected_locale][0]
+    print(f"\nDetected: {detected_locale} ({detected_language_name})")
+    if locale != detected_locale:
+        response_language_name = LANGUAGE_DETAILS[locale][0]
+        print(f"Responding in: {locale} ({response_language_name}, as requested)")
+    print(f"You: {transcript}")
+    print(
+        "\nPreparing an answer; web search will be used when current "
+        "information is needed..."
+    )
+
+    voice = VOICE_BY_LANGUAGE[locale]
+    player = StreamingSpeechPlayer(speech, locale)
+    player.start()
+    print(f"\nAssistant (streaming text and {voice} speech):")
+
+    first_text_at: float | None = None
+    web_search_started_at: float | None = None
+    web_search_completed_at: float | None = None
+
+    def print_text_delta(delta: str) -> None:
+        nonlocal first_text_at
+        if first_text_at is None:
+            first_text_at = time.perf_counter()
+        print(delta, end="", flush=True)
+
+    def observe_stream_event(event_type: str) -> None:
+        nonlocal web_search_started_at, web_search_completed_at
+        now = time.perf_counter()
+        if event_type in {
+            "response.web_search_call.in_progress",
+            "response.web_search_call.searching",
+        }:
+            if web_search_started_at is None:
+                web_search_started_at = now
+        elif event_type == "response.web_search_call.completed":
+            web_search_completed_at = now
+
+    request_started_at = time.perf_counter()
+
+    try:
+        reply = assistant.answer_stream(
+            transcript,
+            locale,
+            history=memory.turns,
+            on_text_delta=print_text_delta,
+            on_spoken_chunk=player.submit,
+            on_stream_event=observe_stream_event,
+        )
+        model_completed_at = time.perf_counter()
+    except BaseException:
+        player.cancel()
+        try:
+            player.wait()
+        except VoiceDemoError:
+            pass
+        raise
+
+    player.close()
+    print()
+    print(f"\nWeb search performed: {'Yes' if reply.web_search_used else 'No'}")
+    if reply.web_search_used:
+        _print_sources(reply.sources)
+    player.wait()
+    _print_turn_timing(
+        utterance.timing,
+        request_started_at=request_started_at,
+        web_search_started_at=web_search_started_at,
+        web_search_completed_at=web_search_completed_at,
+        first_text_at=first_text_at,
+        first_speech_chunk_at=player.first_chunk_queued_at,
+        first_audio_at=player.first_audio_at,
+        model_completed_at=model_completed_at,
+        speech_completed_at=player.completed_at,
+    )
+    # Keep only clean conversational text in memory; citation metadata remains
+    # available in the terminal but is not resent on every follow-up.
+    memory.add(transcript, reply.spoken_text)
+
+
+def _run_voice_session(
+    settings: Settings,
+    speech: SpeechService,
+    assistant: WebGroundedAssistant,
+) -> None:
+    memory = SessionMemory()
+    recognition = create_recognition_session(settings, speech)
+
+    try:
+        recognition.start()
+        print("\nSession started. Listening continuously...")
+        print(f"Transcription: {recognition.provider_name}")
+        print("Speak naturally and pause when the question is complete.")
+        print("Press Q to end the session; during an answer it stops after playback.")
+
+        while True:
+            if _session_stop_requested():
+                return
+
+            utterance = recognition.next_utterance(timeout=0.1)
+            if utterance is None:
+                continue
+            if is_passive_acknowledgement(utterance.transcript):
+                # A filler such as "Hmm" is not a question. Keep the live
+                # recognizer running and do not spend a model/TTS request or
+                # add noise to the session's conversation memory.
+                continue
+
+            # Pause before playback so the microphone cannot capture the
+            # assistant's own synthesized voice.
+            recognition.pause()
+            try:
+                _answer_session_turn(
+                    speech=speech,
+                    assistant=assistant,
+                    memory=memory,
+                    utterance=utterance,
+                )
+            except VoiceDemoError as exc:
+                print(f"\nCould not complete that turn: {exc}", file=sys.stderr)
+            except Exception as exc:
+                print(f"\nUnexpected error: {exc}", file=sys.stderr)
+                if os.getenv("VOICE_DEMO_DEBUG", "").lower() in {"1", "true", "yes"}:
+                    traceback.print_exc()
+
+            if _session_stop_requested():
+                return
+
+            recognition.start()
+            print(
+                f"\nListening for the next question... "
+                f"({len(memory.turns)} remembered turn(s); press Q to stop)"
+            )
+    finally:
+        recognition.close()
+        memory.clear()
+        print("\nSession ended. Temporary conversation memory was cleared.")
+
+
+def run() -> None:
+    _configure_console()
+    _load_dotenv()
+    settings = Settings.from_environment()
+    missing = settings.missing_values()
+    if missing:
+        formatted = "\n  - ".join(missing)
+        raise VoiceDemoError(
+            f"Add these values to .env before running the demo:\n  - {formatted}"
+        )
+
+    speech = SpeechService(settings)
+    assistant = WebGroundedAssistant(settings)
+
+    print("\nMultilingual Saudi Voice Assistant")
+    print("Arabic | English | Malayalam")
+    print("One Enter starts a continuous, temporary-memory voice session.")
+
+    while True:
+        try:
+            command = input(
+                "\nPress Enter to start a session, or type q and press Enter to quit... "
+            ).strip().lower()
+            if command in {"q", "quit", "exit"}:
+                print("Goodbye.")
+                return
+            _run_voice_session(settings, speech, assistant)
+        except (KeyboardInterrupt, EOFError):
+            print("\nGoodbye.")
+            return
+        except VoiceDemoError as exc:
+            print(f"\nCould not complete that turn: {exc}", file=sys.stderr)
+        except Exception as exc:  # Keep the demo loop alive after SDK/network errors.
+            print(f"\nUnexpected error: {exc}", file=sys.stderr)
+            if os.getenv("VOICE_DEMO_DEBUG", "").lower() in {"1", "true", "yes"}:
+                traceback.print_exc()
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except VoiceDemoError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc

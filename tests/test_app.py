@@ -1,0 +1,670 @@
+import unittest
+from types import SimpleNamespace
+
+from app import (
+    ContinuousRecognitionSession,
+    LocalSpeechGate,
+    OpenAILiveRecognitionSession,
+    ResilientRecognitionSession,
+    SUPPORTED_LANGUAGES,
+    SessionMemory,
+    Settings,
+    StreamingSpeechPlayer,
+    VOICE_BY_LANGUAGE,
+    WebGroundedAssistant,
+    azure_openai_base_url,
+    azure_realtime_transcription_url,
+    clean_for_speech,
+    conversation_input,
+    detect_transcript_locale,
+    extract_sources,
+    language_instruction,
+    is_passive_acknowledgement,
+    openai_realtime_transcription_url,
+    openai_transcription_session_update,
+    pop_complete_sentences,
+    realtime_transcription_headers,
+    realtime_transcription_url,
+    response_locale_for_request,
+    response_used_web_search,
+)
+
+
+def ns(**kwargs):
+    return SimpleNamespace(**kwargs)
+
+
+class FakeResponses:
+    def __init__(self, returned_responses):
+        self.returned_responses = list(returned_responses)
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self.returned_responses.pop(0)
+
+
+class FakeClient:
+    def __init__(self, returned_responses):
+        self.responses = FakeResponses(returned_responses)
+
+
+class FakeStream:
+    def __init__(self, events, final_response):
+        self.events = events
+        self.final_response = final_response
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def __iter__(self):
+        return iter(self.events)
+
+    def get_final_response(self):
+        return self.final_response
+
+
+class FakeStreamingResponses(FakeResponses):
+    def __init__(self, events, final_response):
+        super().__init__([])
+        self.events = events
+        self.final_response = final_response
+
+    def stream(self, **kwargs):
+        self.calls.append(kwargs)
+        return FakeStream(self.events, self.final_response)
+
+
+class FakeStreamingClient:
+    def __init__(self, events, final_response):
+        self.responses = FakeStreamingResponses(events, final_response)
+
+
+class FakeSpeechService:
+    def __init__(self):
+        self.created_locales = []
+        self.spoken = []
+
+    def create_synthesizer(self, locale):
+        self.created_locales.append(locale)
+        return object()
+
+    def speak_with_synthesizer(self, synthesizer, text):
+        self.spoken.append(text)
+
+
+class FakeSignal:
+    def __init__(self):
+        self.callbacks = []
+
+    def connect(self, callback):
+        self.callbacks.append(callback)
+
+    def emit(self, event):
+        for callback in self.callbacks:
+            callback(event)
+
+
+class FakeAsyncOperation:
+    def get(self):
+        return None
+
+
+class FakeRecognizer:
+    def __init__(self):
+        self.recognized = FakeSignal()
+        self.canceled = FakeSignal()
+        self.speech_start_detected = FakeSignal()
+        self.speech_end_detected = FakeSignal()
+        self.starts = 0
+        self.stops = 0
+
+    def start_continuous_recognition_async(self):
+        self.starts += 1
+        return FakeAsyncOperation()
+
+    def stop_continuous_recognition_async(self):
+        self.stops += 1
+        return FakeAsyncOperation()
+
+
+class FakeRecognitionSdk:
+    class ResultReason:
+        RecognizedSpeech = "recognized"
+
+    @staticmethod
+    def AutoDetectSourceLanguageResult(result):
+        return ns(language=result.language)
+
+
+class FakeContinuousSpeechService:
+    def __init__(self):
+        self.speechsdk = FakeRecognitionSdk()
+        self.recognizer = FakeRecognizer()
+
+    def create_recognizer(self):
+        return self.recognizer
+
+
+class FakeRecognitionSession:
+    def __init__(self, name, *, fail_start=False, fail_next=False):
+        self.provider_name = name
+        self.fail_start = fail_start
+        self.fail_next = fail_next
+        self.starts = 0
+        self.pauses = 0
+        self.closed = 0
+
+    def start(self):
+        self.starts += 1
+        if self.fail_start:
+            raise RuntimeError("start failed")
+
+    def pause(self):
+        self.pauses += 1
+
+    def next_utterance(self, *, timeout=0.1):
+        if self.fail_next:
+            raise RuntimeError("stream failed")
+        return None
+
+    def close(self):
+        self.closed += 1
+
+
+def pcm_frame(amplitude, *, samples=480):
+    return int(amplitude).to_bytes(2, "little", signed=True) * samples
+
+
+class AppTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = Settings(
+            speech_key="speech-key",
+            speech_endpoint="https://speech.example.test",
+            speech_region="",
+            azure_openai_api_key="openai-key",
+            azure_openai_endpoint="https://example.openai.azure.com",
+            azure_openai_deployment="voice-web-demo",
+        )
+
+    def test_azure_openai_base_url(self):
+        self.assertEqual(
+            azure_openai_base_url("https://example.openai.azure.com"),
+            "https://example.openai.azure.com/openai/v1/",
+        )
+        self.assertEqual(
+            azure_openai_base_url("https://example.openai.azure.com/openai/v1/"),
+            "https://example.openai.azure.com/openai/v1/",
+        )
+
+    def test_saudi_arabic_english_and_malayalam_are_configured(self):
+        self.assertEqual(SUPPORTED_LANGUAGES, ("ar-SA", "en-US", "ml-IN"))
+        self.assertEqual(VOICE_BY_LANGUAGE["ar-SA"], "ar-SA-ZariyahNeural")
+        self.assertEqual(
+            VOICE_BY_LANGUAGE["en-US"], "en-US-AvaMultilingualNeural"
+        )
+        self.assertEqual(VOICE_BY_LANGUAGE["ml-IN"], "ml-IN-SobhanaNeural")
+        self.assertIn("Saudi wording", language_instruction("ar-SA"))
+
+    def test_gpt_live_transcription_configuration(self):
+        settings = Settings(
+            speech_key="speech-key",
+            speech_endpoint="https://speech.example.test",
+            speech_region="",
+            azure_openai_api_key="azure-key",
+            azure_openai_endpoint="https://example.openai.azure.com",
+            azure_openai_deployment="voice-web-demo",
+            transcription_provider="openai",
+            openai_api_key="direct-openai-secret",
+            openai_transcription_keywords=("Riyadh", "TurnB"),
+        )
+
+        url = openai_realtime_transcription_url(settings)
+        event = openai_transcription_session_update(settings)
+        transcription = event["session"]["audio"]["input"]["transcription"]
+
+        self.assertEqual(
+            url,
+            "wss://api.openai.com/v1/realtime?model=gpt-live-transcribe",
+        )
+        self.assertEqual(event["type"], "session.update")
+        self.assertEqual(event["session"]["type"], "transcription")
+        self.assertEqual(
+            event["session"]["audio"]["input"]["format"],
+            {"type": "audio/pcm", "rate": 24000},
+        )
+        self.assertIsNone(event["session"]["audio"]["input"]["turn_detection"])
+        self.assertEqual(transcription["model"], "gpt-live-transcribe")
+        self.assertEqual(transcription["languages"], ["ar", "en", "ml"])
+        self.assertEqual(transcription["delay"], "low")
+        self.assertEqual(transcription["keywords"], ["Riyadh", "TurnB"])
+        self.assertNotIn("direct-openai-secret", repr(event))
+
+    def test_azure_gpt_live_transcription_configuration(self):
+        settings = Settings(
+            speech_key="speech-key",
+            speech_endpoint="https://speech.example.test",
+            speech_region="",
+            azure_openai_api_key="answer-key",
+            azure_openai_endpoint="https://answer.openai.azure.com",
+            azure_openai_deployment="gpt-5.4-mini",
+            transcription_provider="azure_openai",
+            azure_transcription_api_key="azure-live-secret",
+            azure_transcription_endpoint=(
+                "https://live-resource.cognitiveservices.azure.com/"
+            ),
+            azure_transcription_deployment="gpt-live-transcribe",
+        )
+
+        event = openai_transcription_session_update(settings)
+        transcription = event["session"]["audio"]["input"]["transcription"]
+
+        self.assertEqual(
+            azure_realtime_transcription_url(settings),
+            "wss://live-resource.cognitiveservices.azure.com/openai/v1/realtime?intent=transcription",
+        )
+        self.assertEqual(
+            realtime_transcription_url(settings),
+            azure_realtime_transcription_url(settings),
+        )
+        self.assertEqual(
+            realtime_transcription_headers(settings),
+            ["api-key: azure-live-secret"],
+        )
+        self.assertEqual(transcription["model"], "gpt-live-transcribe")
+        self.assertEqual(transcription["languages"], ["ar", "en", "ml"])
+        self.assertNotIn("azure-live-secret", repr(event))
+
+    def test_transcript_script_selects_response_language(self):
+        self.assertEqual(detect_transcript_locale("Hello, how are you?"), "en-US")
+        self.assertEqual(
+            detect_transcript_locale("\u0645\u0631\u062d\u0628\u0627 \u0643\u064a\u0641 \u062d\u0627\u0644\u0643"),
+            "ar-SA",
+        )
+        self.assertEqual(
+            detect_transcript_locale("\u0d28\u0d2e\u0d38\u0d4d\u0d15\u0d3e\u0d30\u0d02"),
+            "ml-IN",
+        )
+        self.assertEqual(detect_transcript_locale("1234"), "en-US")
+
+    def test_explicit_answer_language_overrides_detected_input_language(self):
+        self.assertEqual(
+            response_locale_for_request(
+                "إذن Englishൽ പറഞ്ഞാലാമോ?",
+                "ml-IN",
+            ),
+            "en-US",
+        )
+        self.assertEqual(
+            response_locale_for_request("Please answer in Arabic", "en-US"),
+            "ar-SA",
+        )
+        self.assertEqual(
+            response_locale_for_request("Can you say that in Malayalam?", "en-US"),
+            "ml-IN",
+        )
+        self.assertEqual(
+            response_locale_for_request("ഇതാണോ ഇംഗ്ലീഷ്?", "ml-IN"),
+            "ml-IN",
+        )
+        self.assertEqual(
+            response_locale_for_request(
+                "Then ഇപ്പോൾ ഇംഗ്ലീഷിൽ പറഞ്ഞാൽ മലയാളത്തിൽ അല്ലേ സംസാരിച്ചേ?",
+                "ml-IN",
+            ),
+            "ml-IN",
+        )
+        self.assertEqual(
+            response_locale_for_request(
+                "Why did you answer in English?",
+                "ml-IN",
+            ),
+            "ml-IN",
+        )
+        self.assertEqual(
+            response_locale_for_request(
+                "Could you say that in English?",
+                "ml-IN",
+            ),
+            "en-US",
+        )
+
+    def test_standalone_fillers_are_ignored_but_real_messages_are_not(self):
+        for transcript in ("Hmm.", "hmmm...", "Mm", "ഹ്മ്", "همم"):
+            with self.subTest(transcript=transcript):
+                self.assertTrue(is_passive_acknowledgement(transcript))
+
+        for transcript in ("Hmm, what time is it?", "Okay", "Yes", "No"):
+            with self.subTest(transcript=transcript):
+                self.assertFalse(is_passive_acknowledgement(transcript))
+
+    def test_local_speech_gate_ignores_quiet_and_commits_completed_speech(self):
+        gate = LocalSpeechGate(
+            rms_threshold=500,
+            silence_ms=60,
+            prefix_ms=40,
+            start_ms=40,
+            minimum_speech_ms=60,
+        )
+        quiet = pcm_frame(0)
+        voice = pcm_frame(2000)
+
+        self.assertEqual(gate.process(quiet, now=1.00).audio, b"")
+        self.assertEqual(gate.process(voice, now=1.02).audio, b"")
+        started = gate.process(voice, now=1.04)
+        self.assertTrue(started.audio)
+        self.assertIsNotNone(started.speech_started_at)
+        self.assertFalse(started.commit)
+        self.assertTrue(gate.process(voice, now=1.06).audio)
+        self.assertFalse(gate.process(quiet, now=1.08).commit)
+        self.assertFalse(gate.process(quiet, now=1.10).commit)
+        completed = gate.process(quiet, now=1.12)
+        self.assertTrue(completed.commit)
+        self.assertFalse(completed.clear)
+        self.assertIsNotNone(completed.speech_ended_at)
+
+    def test_gpt_live_completed_event_returns_transcript_and_locale(self):
+        settings = Settings(
+            speech_key="speech-key",
+            speech_endpoint="https://speech.example.test",
+            speech_region="",
+            azure_openai_api_key="azure-key",
+            azure_openai_endpoint="https://example.openai.azure.com",
+            azure_openai_deployment="voice-web-demo",
+            transcription_provider="openai",
+            openai_api_key="direct-openai-secret",
+        )
+        session = OpenAILiveRecognitionSession(
+            settings,
+            websocket_module=object(),
+            sounddevice_module=object(),
+        )
+        session._accept_audio.set()
+        session._awaiting_completion = True
+        session._listening_started_at = 1.0
+        session._speech_started_at = 2.0
+        session._speech_ended_at = 3.0
+
+        session._handle_server_event(
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "item-1",
+                "transcript": "\u0645\u0631\u062d\u0628\u0627",
+            }
+        )
+
+        utterance = session.next_utterance(timeout=0.01)
+        self.assertEqual(utterance.transcript, "\u0645\u0631\u062d\u0628\u0627")
+        self.assertEqual(utterance.locale, "ar-SA")
+        self.assertEqual(utterance.timing.speech_started_at, 2.0)
+        self.assertEqual(utterance.timing.speech_ended_at, 3.0)
+
+    def test_resilient_recognizer_switches_to_azure_if_gpt_live_fails(self):
+        primary = FakeRecognitionSession("GPT Live", fail_start=True)
+        fallback = FakeRecognitionSession("Azure Speech")
+        notices = []
+        session = ResilientRecognitionSession(
+            primary,
+            lambda: fallback,
+            notify=notices.append,
+        )
+
+        session.start()
+
+        self.assertEqual(primary.closed, 1)
+        self.assertEqual(fallback.starts, 1)
+        self.assertEqual(session.provider_name, "Azure Speech")
+        self.assertIn("Switching this session to Azure STT", notices[0])
+
+    def test_clean_for_speech(self):
+        text = "**Answer** [1] — [Read more](https://example.com) https://extra.test"
+        self.assertEqual(clean_for_speech(text), "Answer — Read more")
+
+    def test_clean_for_speech_drops_parenthetical_web_citation(self):
+        text = "Current answer. ([Official source](https://example.com))"
+        self.assertEqual(clean_for_speech(text), "Current answer.")
+
+    def test_clean_for_speech_removes_annotated_span(self):
+        text = "The answer is current. [source]"
+        self.assertEqual(clean_for_speech(text, [(23, 31)]), "The answer is current.")
+
+    def test_extract_sources_prefers_citation_title_and_deduplicates(self):
+        citation = ns(
+            type="url_citation",
+            start_index=10,
+            end_index=20,
+            title="Example article",
+            url="https://example.com/article",
+        )
+        message = ns(type="message", content=[ns(annotations=[citation])])
+        search = ns(
+            type="web_search_call",
+            action=ns(
+                sources=[
+                    ns(url="https://example.com/article"),
+                    ns(url="https://second.example/path"),
+                ]
+            ),
+        )
+        response = ns(output=[search, message])
+
+        sources = extract_sources(response)
+
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(sources[0].title, "Example article")
+        self.assertEqual(sources[1].title, "second.example")
+        self.assertTrue(response_used_web_search(response))
+
+    def test_answer_allows_intelligent_search_routing(self):
+        response = ns(
+            output_text="Hello!",
+            output=[
+                ns(type="message", content=[ns(annotations=[])]),
+            ],
+        )
+        client = FakeClient([response])
+        assistant = WebGroundedAssistant(self.settings, client=client)
+
+        reply = assistant.answer("Say hello", "en-US")
+
+        self.assertEqual(len(client.responses.calls), 1)
+        self.assertFalse(reply.web_search_used)
+        self.assertEqual(reply.spoken_text, "Hello!")
+        self.assertEqual(client.responses.calls[0]["tool_choice"], "auto")
+        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "low"})
+        self.assertEqual(client.responses.calls[0]["max_output_tokens"], 1200)
+        self.assertEqual(
+            client.responses.calls[0]["tools"][0]["search_context_size"], "low"
+        )
+        self.assertIn(
+            "do not search automatically for every turn",
+            client.responses.calls[0]["instructions"],
+        )
+        self.assertIn(
+            "Do not add unsolicited suggestions",
+            client.responses.calls[0]["instructions"],
+        )
+        self.assertIn(
+            "ask one brief natural clarification question only",
+            client.responses.calls[0]["instructions"],
+        )
+        self.assertIn("Saudi laws or regulations", client.responses.calls[0]["instructions"])
+        self.assertEqual(
+            client.responses.calls[0]["tools"][0]["user_location"],
+            {
+                "type": "approximate",
+                "country": "SA",
+                "city": "Riyadh",
+                "region": "Riyadh",
+                "timezone": "Asia/Riyadh",
+            },
+        )
+
+    def test_session_memory_is_added_to_follow_up_input_and_cleared(self):
+        memory = SessionMemory(max_turns=2)
+        memory.add("Who is the CEO?", "The CEO is Alex.")
+        memory.add("Where is the company?", "It is in Bengaluru.")
+        memory.add("What was the first answer?", "It identified the CEO.")
+
+        request_input = conversation_input("How old are they?", memory.turns)
+
+        self.assertEqual(len(memory.turns), 2)
+        self.assertEqual(
+            request_input,
+            [
+                {"role": "user", "content": "Where is the company?"},
+                {"role": "assistant", "content": "It is in Bengaluru."},
+                {"role": "user", "content": "What was the first answer?"},
+                {"role": "assistant", "content": "It identified the CEO."},
+                {"role": "user", "content": "How old are they?"},
+            ],
+        )
+
+        memory.clear()
+        self.assertEqual(memory.turns, ())
+
+    def test_answer_sends_existing_session_history(self):
+        response = ns(
+            output_text="It refers to the previous answer.",
+            output=[
+                ns(type="web_search_call", action=ns(sources=[])),
+                ns(type="message", content=[ns(annotations=[])]),
+            ],
+        )
+        client = FakeClient([response])
+        assistant = WebGroundedAssistant(self.settings, client=client)
+        memory = SessionMemory()
+        memory.add("What is Project A?", "Project A is the first project.")
+
+        assistant.answer("How much does it cost?", "en-US", history=memory.turns)
+
+        self.assertEqual(
+            client.responses.calls[0]["input"][-1],
+            {"role": "user", "content": "How much does it cost?"},
+        )
+        self.assertEqual(
+            client.responses.calls[0]["input"][1],
+            {"role": "assistant", "content": "Project A is the first project."},
+        )
+
+    def test_continuous_recognition_pauses_and_drops_playback_audio(self):
+        speech = FakeContinuousSpeechService()
+        session = ContinuousRecognitionSession(speech)
+        recognized = ns(
+            result=ns(
+                reason=FakeRecognitionSdk.ResultReason.RecognizedSpeech,
+                text="First question",
+                language="en-US",
+            )
+        )
+
+        session.start()
+        speech.recognizer.speech_start_detected.emit(ns())
+        speech.recognizer.speech_end_detected.emit(ns())
+        speech.recognizer.recognized.emit(recognized)
+        utterance = session.next_utterance(timeout=0.01)
+        self.assertIsNotNone(utterance)
+        self.assertEqual(utterance.transcript, "First question")
+        self.assertEqual(utterance.locale, "en-US")
+        self.assertIsNotNone(utterance.timing.listening_started_at)
+        self.assertIsNotNone(utterance.timing.speech_started_at)
+        self.assertIsNotNone(utterance.timing.speech_ended_at)
+        self.assertGreaterEqual(
+            utterance.timing.transcript_received_at,
+            utterance.timing.speech_ended_at,
+        )
+
+        session.pause()
+        speech.recognizer.recognized.emit(
+            ns(
+                result=ns(
+                    reason=FakeRecognitionSdk.ResultReason.RecognizedSpeech,
+                    text="Assistant speaker audio",
+                    language="en-US",
+                )
+            )
+        )
+        self.assertIsNone(session.next_utterance(timeout=0.01))
+
+        session.start()
+        session.close()
+        self.assertEqual(speech.recognizer.starts, 2)
+        self.assertEqual(speech.recognizer.stops, 2)
+
+    def test_pop_complete_sentences_keeps_streaming_remainder(self):
+        chunks, remainder = pop_complete_sentences(
+            "Dr. Rao confirmed it. രണ്ടാം വാചകം പൂർത്തിയായി. unfinished"
+        )
+        self.assertEqual(
+            chunks,
+            ("Dr. Rao confirmed it.", "രണ്ടാം വാചകം പൂർത്തിയായി."),
+        )
+        self.assertEqual(remainder, "unfinished")
+
+    def test_answer_stream_emits_text_and_sentence_speech_chunks(self):
+        final_response = ns(
+            output_text="Current answer. Second sentence.",
+            output=[
+                ns(type="web_search_call", action=ns(sources=[])),
+                ns(type="message", content=[ns(annotations=[])]),
+            ],
+        )
+        events = [
+            ns(type="response.web_search_call.in_progress"),
+            ns(type="response.web_search_call.searching"),
+            ns(type="response.web_search_call.completed"),
+            ns(type="response.output_text.delta", delta="Current answer. "),
+            ns(type="response.output_text.delta", delta="Second sentence."),
+            ns(type="response.completed"),
+        ]
+        client = FakeStreamingClient(events, final_response)
+        assistant = WebGroundedAssistant(self.settings, client=client)
+        text_deltas = []
+        spoken_chunks = []
+        stream_events = []
+
+        reply = assistant.answer_stream(
+            "What is current?",
+            "en-US",
+            on_text_delta=text_deltas.append,
+            on_spoken_chunk=spoken_chunks.append,
+            on_stream_event=stream_events.append,
+        )
+
+        self.assertEqual("".join(text_deltas), final_response.output_text)
+        self.assertEqual(spoken_chunks, ["Current answer.", "Second sentence."])
+        self.assertEqual(
+            stream_events[:3],
+            [
+                "response.web_search_call.in_progress",
+                "response.web_search_call.searching",
+                "response.web_search_call.completed",
+            ],
+        )
+        self.assertTrue(reply.web_search_used)
+        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "low"})
+
+    def test_streaming_speech_player_preserves_chunk_order(self):
+        speech = FakeSpeechService()
+        player = StreamingSpeechPlayer(speech, "ml-IN")
+
+        player.start()
+        player.submit("ആദ്യ വാചകം.")
+        player.submit("രണ്ടാം വാചകം.")
+        player.close()
+        player.wait()
+
+        self.assertEqual(speech.created_locales, ["ml-IN"])
+        self.assertIsNotNone(player.first_chunk_queued_at)
+        self.assertIsNotNone(player.first_audio_at)
+        self.assertIsNotNone(player.completed_at)
+        self.assertLessEqual(player.first_chunk_queued_at, player.completed_at)
+        self.assertLessEqual(player.first_audio_at, player.completed_at)
+        self.assertEqual(speech.spoken, ["ആദ്യ വാചകം.", "രണ്ടാം വാചകം."])
+
+
+if __name__ == "__main__":
+    unittest.main()

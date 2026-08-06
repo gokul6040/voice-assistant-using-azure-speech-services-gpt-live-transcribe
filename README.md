@@ -35,8 +35,6 @@ You need:
 3. A separate or shared Azure OpenAI resource with a Responses-compatible answer-model deployment and web search enabled.
 4. A working Windows microphone and speaker.
 
-The GPT Live deployment can belong to a different Azure resource than the answer model, so the application keeps their endpoints and keys separate. Do not place keys in source code or commit `.env`.
-
 ## Install
 
 Open PowerShell in this folder and run:
@@ -82,7 +80,6 @@ WEB_SEARCH_TIMEZONE=Asia/Riyadh
 
 `SPEECH_REGION` can be used instead of `SPEECH_ENDPOINT`. Keep both Azure deployment settings equal to their actual deployment names.
 
-If the Azure GPT Live configuration is missing or its connection fails, the program reports the issue and switches that session to Azure Speech STT. To deliberately use only Azure Speech, set `TRANSCRIPTION_PROVIDER=azure_speech`. A direct OpenAI alternative remains supported with `TRANSCRIPTION_PROVIDER=openai`, `OPENAI_API_KEY`, and `OPENAI_TRANSCRIPTION_MODEL`.
 
 Optional transcription tuning:
 
@@ -104,41 +101,3 @@ Press Enter once, wait for `Session started`, and speak. Pause naturally to subm
 The assistant answers directly in a natural conversational style. It does not append unsolicited offers or menus of possible follow-ups. If a question is incomplete, it asks one short clarification. Explicit requests such as “say that in English,” “in Arabic,” or “in Malayalam” switch both the answer language and the Azure TTS voice for that turn.
 
 Press `Q` while listening to end the active session. During an answer, `Q` takes effect after playback. Ending a session clears all temporary conversation memory.
-
-## Test
-
-All protocol construction, speech gating, transcript language selection, fallback behavior, response parsing, memory, streaming, and TTS queue tests run without cloud credentials:
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
-
-## Behavior and limitations
-
-- Local speech gating waits for speech, includes short leading audio, and explicitly commits after a natural pause. It reduces unnecessary audio upload and avoids asking the transcription service to identify continuous room silence.
-- GPT Live uses one persistent WebSocket for the voice session, avoiding a new network handshake for every question.
-- If the GPT Live connection or microphone stream fails, the active session switches to Azure Speech STT and continues. Azure TTS is always used in this version.
-- Language selection is deterministic from the returned script because GPT Live Transcribe does not provide detected-language metadata. For heavily code-switched text, the dominant Arabic, Latin, or Malayalam script selects one voice for the full answer.
-- Web search uses `tool_choice="auto"`. The model searches current or changeable topics such as Saudi news, laws, weather, prices, schedules, and public officials; it skips greetings and ordinary memory-based follow-ups.
-- Known non-fatal Pydantic serializer warnings caused by newer Azure web-search response objects are suppressed; other Python and SDK warnings remain visible.
-- `search_context_size="low"`, low reasoning effort, streaming text, and sentence-by-sentence TTS remain enabled to reduce perceived latency.
-- The most recent 20 successful turns are kept only in process memory. `Q`, program exit, or an unrecoverable session error clears them.
-- Barge-in is not enabled: microphone capture is paused while the assistant speaks.
-
-## Troubleshooting
-
-- **GPT Live 401/403:** check `AZURE_TRANSCRIPTION_API_KEY` against the resource named by `AZURE_TRANSCRIPTION_ENDPOINT`; the key for another Azure OpenAI resource will not work.
-- **GPT Live 404:** use the resource-level endpoint from Azure's Keys and Endpoint page and the exact `AZURE_TRANSCRIPTION_DEPLOYMENT` name. The application uses Azure's GA `/openai/v1/realtime?intent=transcription` route.
-- **No microphone input:** allow desktop microphone access in Windows and confirm the intended microphone is the default device.
-- **Too sensitive or not sensitive enough:** increase or decrease `LOCAL_VAD_RMS_THRESHOLD`. Adjust `LOCAL_VAD_SILENCE_MS` if turns commit too quickly or slowly.
-- **Azure OpenAI 401/403:** recheck the Azure endpoint/key and confirm web search is enabled.
-- **Deployment not found:** `AZURE_OPENAI_DEPLOYMENT` must be the deployment name, not only the underlying model name.
-- **Detailed errors:** set `VOICE_DEMO_DEBUG=1`, rerun, and inspect the traceback without sharing credentials.
-
-## References
-
-- [OpenAI Realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
-- [OpenAI Realtime WebSocket](https://developers.openai.com/api/docs/guides/realtime-websocket)
-- [Azure OpenAI Realtime WebSocket and transcription](https://learn.microsoft.com/azure/foundry/openai/how-to/realtime-audio-websockets)
-- [Azure Responses API web search](https://learn.microsoft.com/azure/foundry/openai/how-to/web-search)
-- [Azure Speech language and voice support](https://learn.microsoft.com/azure/ai-services/speech-service/language-support?tabs=stt-tts)

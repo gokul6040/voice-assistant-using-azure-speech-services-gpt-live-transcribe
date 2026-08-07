@@ -1,6 +1,6 @@
 # Multilingual Saudi Voice Assistant
 
-A Windows-friendly Python voice assistant for Arabic, English, and Malayalam. Press Enter once to begin a temporary continuous session, ask questions and follow-ups naturally, then press `Q` to end the session and erase its in-memory conversation history.
+A Windows-friendly Python voice assistant for Arabic, English, and Malayalam. Its local browser interface shows a live microphone-responsive wave while listening, distinct processing and web-search states, and an animated output wave while the assistant speaks. It intentionally does not display conversation transcripts. The original terminal interface remains available.
 
 GPT Live Transcribe is the primary speech-to-text engine. The existing Azure Speech recognizer remains an automatic fallback, while Azure Speech still handles text-to-speech. The Azure-hosted language model streams answers and intelligently uses web search only when current information is relevant.
 
@@ -18,6 +18,11 @@ Default microphone (24 kHz mono PCM)
   -> Azure Speech text-to-speech
   -> default speaker
   -> automatically resume listening
+
+Local browser UI
+  <- live state and microphone-level events from Python
+  -> Start / End session controls
+  -> closing the browser stops the local application
 ```
 
 The GPT Live session is given the language hints `ar`, `en`, and `ml`, a Saudi-oriented transcription prompt, and low transcription delay. GPT Live Transcribe returns text rather than a detected-language field, so the application selects the answer and TTS locale from the dominant script in the transcript:
@@ -34,6 +39,7 @@ You need:
 2. An Azure Speech resource and its key plus endpoint (or region), for TTS and STT fallback.
 3. A separate or shared Azure OpenAI resource with a Responses-compatible answer-model deployment and web search enabled.
 4. A working Windows microphone and speaker.
+5. Node.js with npm, used to build the browser interface.
 
 The GPT Live deployment can belong to a different Azure resource than the answer model, so the application keeps their endpoints and keys separate. Do not place keys in source code or commit `.env`.
 
@@ -51,6 +57,8 @@ Or install manually:
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm install
+npm run build
 ```
 
 ## Configure
@@ -95,6 +103,25 @@ LOCAL_VAD_SILENCE_MS=700
 
 ## Run
 
+### Browser interface
+
+Launch the interactive browser interface:
+
+```powershell
+.\start_gui.ps1
+```
+
+Select **Start** once and speak naturally. The session keeps listening after every answer until it is ended. The central visual indicates what the assistant is doing:
+
+- **Listening** — the green wave remains flat in silence and responds to real microphone activity.
+- **Processing** — a blue animation shows that the response is being prepared.
+- **Searching** — a violet animation appears when current information is being checked.
+- **Speaking** — an amber waveform moves while Azure Speech plays the answer.
+
+Select **End session** to stop listening and clear the temporary memory while leaving the interface open. Close the browser tab or window to exit the local application itself. A page refresh reconnects automatically.
+
+### Terminal interface
+
 ```powershell
 .\.venv\Scripts\python.exe app.py
 ```
@@ -111,6 +138,7 @@ All protocol construction, speech gating, transcript language selection, fallbac
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+npm run build
 ```
 
 ## Behavior and limitations
@@ -122,7 +150,7 @@ All protocol construction, speech gating, transcript language selection, fallbac
 - Web search uses `tool_choice="auto"`. The model searches current or changeable topics such as Saudi news, laws, weather, prices, schedules, and public officials; it skips greetings and ordinary memory-based follow-ups.
 - Known non-fatal Pydantic serializer warnings caused by newer Azure web-search response objects are suppressed; other Python and SDK warnings remain visible.
 - `search_context_size="low"`, low reasoning effort, streaming text, and sentence-by-sentence TTS remain enabled to reduce perceived latency.
-- The most recent 20 successful turns are kept only in process memory. `Q`, program exit, or an unrecoverable session error clears them.
+- The most recent 20 successful turns are kept only in process memory. Ending the browser session, closing the browser, `Q` in terminal mode, or program exit clears them.
 - Barge-in is not enabled: microphone capture is paused while the assistant speaks.
 
 ## Troubleshooting

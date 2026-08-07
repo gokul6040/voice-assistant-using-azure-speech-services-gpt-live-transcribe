@@ -38,6 +38,9 @@ dist/
 *.egg-info/
 .eggs/
 
+# Browser interface
+node_modules/
+
 # Editors
 .idea/
 .vscode/

@@ -1,0 +1,553 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=Rajdhani:wght@500;600;700&display=swap');
+
+:root {
+  color-scheme: dark;
+  font-family: 'Inter', 'Segoe UI', sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  min-width: 320px;
+  min-height: 540px;
+  background: #020607;
+  overflow: hidden;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--state-color);
+  outline-offset: 5px;
+}
+
+.app-shell {
+  width: 100vw;
+  height: 100vh;
+  min-height: 540px;
+  position: relative;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  overflow: hidden;
+  isolation: isolate;
+  user-select: none;
+  background:
+    radial-gradient(circle at 50% 45%, rgba(var(--state-rgb), 0.095), transparent 34%),
+    radial-gradient(ellipse at 50% 40%, #0b1718 0%, #071011 46%, #030809 78%, #020506 100%);
+  transition: background 700ms ease;
+}
+
+.app-shell::before {
+  content: '';
+  position: absolute;
+  inset: 18px;
+  z-index: -1;
+  border: 1px solid rgba(var(--state-rgb), 0.23);
+  border-radius: 22px;
+  box-shadow:
+    inset 0 0 50px rgba(0, 0, 0, 0.3),
+    0 0 36px rgba(var(--state-rgb), 0.04);
+  pointer-events: none;
+  transition: border-color 700ms ease;
+}
+
+.ambient-glow {
+  position: absolute;
+  width: min(760px, 76vw);
+  aspect-ratio: 1.45;
+  left: 50%;
+  top: 44%;
+  z-index: -1;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(ellipse, rgba(var(--state-rgb), 0.12), transparent 70%);
+  filter: blur(16px);
+  transition: background 700ms ease;
+  pointer-events: none;
+}
+
+.corner-pattern {
+  position: absolute;
+  width: 210px;
+  height: 210px;
+  z-index: -1;
+  opacity: 0.12;
+  background:
+    repeating-conic-gradient(
+      from 45deg,
+      rgba(var(--state-rgb), 0.58) 0deg 1deg,
+      transparent 1deg 45deg
+    );
+  mask-image: radial-gradient(circle at 0 0, black 0%, transparent 72%);
+  transition: background 700ms ease;
+}
+
+.corner-pattern-tl {
+  top: 18px;
+  left: 18px;
+}
+
+.corner-pattern-tr {
+  top: 18px;
+  right: 18px;
+  transform: rotate(90deg);
+}
+
+.corner-pattern-bl {
+  bottom: 18px;
+  left: 18px;
+  transform: rotate(-90deg);
+}
+
+.corner-pattern-br {
+  right: 18px;
+  bottom: 18px;
+  transform: rotate(180deg);
+}
+
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding-top: 30px;
+  color: rgba(255, 255, 255, 0.34);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.2em;
+}
+
+.connection-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #57616a;
+  box-shadow: 0 0 8px rgba(87, 97, 106, 0.5);
+  transition: all 400ms ease;
+}
+
+.connection-dot-online {
+  background: var(--state-color);
+  box-shadow: 0 0 12px rgba(var(--state-rgb), 0.8);
+}
+
+.voice-stage {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(12px, 2vh, 24px);
+  padding: 8px 24px;
+  position: relative;
+  z-index: 1;
+}
+
+.wave-zone {
+  width: min(900px, 90vw);
+  height: clamp(230px, 34vh, 300px);
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.orb {
+  --orb-size: clamp(210px, 27vh, 262px);
+  width: var(--orb-size);
+  height: var(--orb-size);
+  position: relative;
+  flex: 0 0 auto;
+  z-index: 2;
+}
+
+.orb-frame {
+  position: absolute;
+  inset: 0;
+  border: 1.5px solid var(--state-color);
+  border-radius: 50%;
+  box-shadow:
+    0 0 16px rgba(var(--state-rgb), 0.72),
+    0 0 42px rgba(var(--state-rgb), 0.2);
+  transition: all 700ms ease;
+}
+
+.orb-frame::after {
+  content: '';
+  position: absolute;
+  inset: 8px;
+  border: 1px dashed rgba(var(--state-rgb), 0.33);
+  border-radius: 50%;
+}
+
+.orb-active .orb-frame::after {
+  animation: ring-rotate 12s linear infinite;
+}
+
+.orb-body {
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 35% 28%, rgba(var(--state-rgb), 0.24), transparent 31%),
+    radial-gradient(circle at 52% 55%, rgba(var(--state-rgb), 0.11), #081112 58%, #030708 100%);
+  box-shadow:
+    inset 0 0 44px rgba(0, 0, 0, 0.62),
+    inset 0 -24px 35px rgba(0, 0, 0, 0.36);
+  transition: background 700ms ease;
+}
+
+.orb-waveform {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+}
+
+.orb-highlight {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at 30% 22%, rgba(255, 255, 255, 0.1), transparent 48%);
+  pointer-events: none;
+}
+
+.pulse-ring {
+  position: absolute;
+  border: 1px solid rgba(var(--state-rgb), 0.3);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.pulse-ring-one {
+  inset: -13px;
+  animation: pulse-ring 2.2s ease-out infinite;
+}
+
+.pulse-ring-two {
+  inset: -34px;
+  animation: pulse-ring 2.7s ease-out 450ms infinite;
+}
+
+.pulse-ring-three {
+  inset: -58px;
+  animation: pulse-ring 3.2s ease-out 900ms infinite;
+}
+
+.side-wave {
+  width: min(320px, 34vw);
+  height: 150px;
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.side-wave-left {
+  right: calc(50% + clamp(118px, 14vh, 145px));
+}
+
+.side-wave-right {
+  left: calc(50% + clamp(118px, 14vh, 145px));
+}
+
+.status-block {
+  min-height: 74px;
+  text-align: center;
+}
+
+.status-block h1 {
+  margin: 0;
+  color: var(--state-color);
+  font-family: 'Rajdhani', 'Segoe UI', sans-serif;
+  font-size: clamp(31px, 4.2vh, 42px);
+  font-weight: 600;
+  letter-spacing: 0.055em;
+  line-height: 1;
+  text-shadow: 0 0 26px rgba(var(--state-rgb), 0.45);
+  transition: color 650ms ease, text-shadow 650ms ease;
+  animation: status-enter 320ms ease-out;
+}
+
+.status-block p {
+  margin: 9px 0 0;
+  color: rgba(255, 255, 255, 0.46);
+  font-size: 13px;
+  font-weight: 300;
+  letter-spacing: 0.075em;
+}
+
+.state-progress {
+  height: 16px;
+  display: flex;
+  align-items: center;
+}
+
+.progress-segment {
+  display: flex;
+  align-items: center;
+}
+
+.progress-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.13);
+  transition: all 400ms ease;
+}
+
+.progress-dot-active {
+  width: 8px;
+  height: 8px;
+  background: var(--dot-color);
+  box-shadow: 0 0 12px var(--dot-color);
+}
+
+.progress-line {
+  width: 28px;
+  height: 1px;
+  margin: 0 8px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.controls {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 24px;
+}
+
+.control {
+  width: 86px;
+  min-height: 78px;
+  padding: 0;
+  border: 0;
+  color: rgba(255, 255, 255, 0.76);
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: opacity 300ms ease, transform 250ms ease;
+}
+
+.control:not(:disabled):hover {
+  transform: translateY(-2px);
+}
+
+.control:disabled {
+  cursor: default;
+  opacity: 0.3;
+}
+
+.control-label {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.microphone-glyph,
+.stop-glyph {
+  width: 54px;
+  height: 54px;
+  position: relative;
+  display: block;
+  border-radius: 50%;
+}
+
+.microphone-glyph {
+  border: 1px solid rgba(78, 242, 166, 0.58);
+  background: radial-gradient(circle at 38% 32%, rgba(78, 242, 166, 0.18), rgba(78, 242, 166, 0.035));
+  box-shadow: 0 0 18px rgba(78, 242, 166, 0.16);
+}
+
+.microphone-capsule {
+  position: absolute;
+  width: 7px;
+  height: 19px;
+  top: 13px;
+  left: 23px;
+  border-radius: 6px;
+  background: #65f4b2;
+}
+
+.microphone-arc {
+  position: absolute;
+  width: 19px;
+  height: 14px;
+  left: 17px;
+  top: 22px;
+  border: 2px solid #65f4b2;
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
+}
+
+.microphone-stem {
+  position: absolute;
+  width: 2px;
+  height: 7px;
+  left: 26px;
+  top: 35px;
+  background: #65f4b2;
+}
+
+.microphone-stem::after {
+  content: '';
+  position: absolute;
+  width: 12px;
+  height: 2px;
+  left: -5px;
+  bottom: 0;
+  border-radius: 2px;
+  background: #65f4b2;
+}
+
+.stop-glyph {
+  border: 1px solid rgba(255, 96, 120, 0.5);
+  background: radial-gradient(circle at 38% 32%, rgba(255, 96, 120, 0.16), rgba(255, 96, 120, 0.035));
+  box-shadow: 0 0 16px rgba(255, 96, 120, 0.12);
+}
+
+.stop-glyph::after {
+  content: '';
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  left: 20px;
+  top: 20px;
+  border-radius: 2px;
+  background: #ff6d82;
+  box-shadow: 0 0 9px rgba(255, 96, 120, 0.45);
+}
+
+.app-footer {
+  min-height: 52px;
+  padding: 0 35px 24px;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: end;
+  gap: 18px;
+  color: rgba(255, 255, 255, 0.25);
+  font-size: 9px;
+  font-weight: 400;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.service-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.language-list {
+  text-align: center;
+}
+
+.privacy-note {
+  text-align: right;
+}
+
+@keyframes pulse-ring {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.64;
+  }
+  100% {
+    transform: scale(1.28);
+    opacity: 0;
+  }
+}
+
+@keyframes ring-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes status-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 760px) {
+  .app-shell::before {
+    inset: 10px;
+    border-radius: 16px;
+  }
+
+  .corner-pattern {
+    width: 130px;
+    height: 130px;
+  }
+
+  .side-wave {
+    width: 25vw;
+  }
+
+  .app-footer {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    gap: 5px;
+    padding-bottom: 18px;
+  }
+
+  .service-name,
+  .privacy-note {
+    text-align: center;
+  }
+}
+
+@media (max-height: 680px) {
+  .app-header {
+    padding-top: 22px;
+  }
+
+  .voice-stage {
+    gap: 9px;
+  }
+
+  .wave-zone {
+    height: 224px;
+  }
+
+  .orb {
+    --orb-size: 204px;
+  }
+
+  .app-footer {
+    padding-bottom: 18px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}

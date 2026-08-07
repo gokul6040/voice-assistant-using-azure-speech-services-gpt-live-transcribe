@@ -48,6 +48,12 @@ class VoiceDemoError(RuntimeError):
     """An expected, user-actionable application error."""
 
 
+def _notify_console(message: str) -> None:
+    """Write a diagnostic when a console exists (pythonw has no stderr)."""
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
+
+
 def _environment_int(name: str, default: int, *, minimum: int) -> int:
     raw = os.getenv(name, "").strip()
     if not raw:
@@ -313,6 +319,18 @@ def pcm16_rms(audio: bytes) -> int:
         return 0
     mean_square = sum(sample * sample for sample in samples) / len(samples)
     return int(math.sqrt(mean_square))
+
+
+def microphone_activity_level(audio: bytes, *, rms_threshold: int) -> float:
+    """Map microphone PCM to a quiet-at-rest activity value between zero and one."""
+    level = pcm16_rms(audio)
+    if level < rms_threshold:
+        return 0.0
+
+    # Reserve a small visible floor for speech that only just crosses the gate,
+    # then scale louder speech across the rest of the visualizer's range.
+    span = max(1, rms_threshold * 7)
+    return min(1.0, 0.12 + ((level - rms_threshold) / span) * 0.88)
 
 
 class LocalSpeechGate:
@@ -807,10 +825,16 @@ class ContinuousRecognitionSession:
 
     provider_name = "Azure Speech"
 
-    def __init__(self, speech_service: SpeechService):
+    def __init__(
+        self,
+        speech_service: SpeechService,
+        *,
+        on_input_level: Callable[[float], None] | None = None,
+    ):
         self.speech_service = speech_service
         self.speechsdk = speech_service.speechsdk
         self.recognizer = speech_service.create_recognizer()
+        self._on_input_level = on_input_level
         self._results: queue.Queue[RecognizedUtterance | BaseException] = queue.Queue()
         self._accept_results = threading.Event()
         self._running = False
@@ -825,9 +849,23 @@ class ContinuousRecognitionSession:
         self.recognizer.speech_start_detected.connect(self._on_speech_start_detected)
         self.recognizer.speech_end_detected.connect(self._on_speech_end_detected)
 
+    def _report_input_level(self, level: float) -> None:
+        if self._on_input_level is None:
+            return
+        try:
+            self._on_input_level(max(0.0, min(1.0, level)))
+        except Exception:
+            # A visual callback must never interrupt speech recognition.
+            pass
+
+    def prepare(self) -> None:
+        """Azure Speech is prepared when the recognizer is constructed."""
+        return
+
     def _on_speech_start_detected(self, _event: Any) -> None:
         if not self._accept_results.is_set():
             return
+        self._report_input_level(0.65)
         with self._timing_lock:
             self._speech_started_at = time.perf_counter()
             self._speech_ended_at = None
@@ -835,6 +873,7 @@ class ContinuousRecognitionSession:
     def _on_speech_end_detected(self, _event: Any) -> None:
         if not self._accept_results.is_set():
             return
+        self._report_input_level(0.0)
         with self._timing_lock:
             self._speech_ended_at = time.perf_counter()
 
@@ -906,6 +945,7 @@ class ContinuousRecognitionSession:
             self._speech_started_at = None
             self._speech_ended_at = None
         self._accept_results.set()
+        self._report_input_level(0.0)
         try:
             self.recognizer.start_continuous_recognition_async().get()
             self._running = True
@@ -915,6 +955,7 @@ class ContinuousRecognitionSession:
 
     def pause(self) -> None:
         self._accept_results.clear()
+        self._report_input_level(0.0)
         if self._running:
             try:
                 self.recognizer.stop_continuous_recognition_async().get()
@@ -951,6 +992,7 @@ class OpenAILiveRecognitionSession:
         *,
         websocket_module: Any = None,
         sounddevice_module: Any = None,
+        on_input_level: Callable[[float], None] | None = None,
     ):
         self.settings = settings
         if settings.transcription_provider == "azure_openai":
@@ -1003,6 +1045,7 @@ class OpenAILiveRecognitionSession:
 
         self.websocket_module = websocket_module
         self.sounddevice_module = sounddevice_module
+        self._on_input_level = on_input_level
         self._results: queue.Queue[RecognizedUtterance | BaseException] = queue.Queue()
         self._accept_audio = threading.Event()
         self._closing = threading.Event()
@@ -1026,6 +1069,15 @@ class OpenAILiveRecognitionSession:
         self._listening_started_at: float | None = None
         self._speech_started_at: float | None = None
         self._speech_ended_at: float | None = None
+
+    def _report_input_level(self, level: float) -> None:
+        if self._on_input_level is None:
+            return
+        try:
+            self._on_input_level(max(0.0, min(1.0, level)))
+        except Exception:
+            # A visual callback must never interrupt microphone capture.
+            pass
 
     def _record_error(self, error: BaseException) -> None:
         if self._closing.is_set():
@@ -1084,6 +1136,12 @@ class OpenAILiveRecognitionSession:
             )
         if self._startup_error is not None:
             raise self._startup_error
+
+    def prepare(self) -> None:
+        """Open the persistent transcription connection without starting the mic."""
+        if self._closed:
+            raise VoiceDemoError("Cannot prepare a closed GPT Live session.")
+        self._connect()
 
     def _receive_events(self) -> None:
         timeout_error = getattr(
@@ -1198,7 +1256,14 @@ class OpenAILiveRecognitionSession:
                     if self._awaiting_completion:
                         continue
 
-                output = self._gate.process(bytes(frame), now=time.perf_counter())
+                frame_bytes = bytes(frame)
+                self._report_input_level(
+                    microphone_activity_level(
+                        frame_bytes,
+                        rms_threshold=self.settings.local_vad_rms_threshold,
+                    )
+                )
+                output = self._gate.process(frame_bytes, now=time.perf_counter())
                 if output.speech_started_at is not None:
                     with self._timing_lock:
                         self._speech_started_at = output.speech_started_at
@@ -1214,12 +1279,14 @@ class OpenAILiveRecognitionSession:
                         self._speech_started_at = None
                         self._speech_ended_at = None
                 elif output.commit:
+                    self._report_input_level(0.0)
                     with self._state_lock:
                         self._awaiting_completion = True
                     self._send_event({"type": "input_audio_buffer.commit"})
         except BaseException as exc:
             self._record_error(exc)
         finally:
+            self._report_input_level(0.0)
             if stream is not None:
                 try:
                     stream.stop()
@@ -1264,6 +1331,7 @@ class OpenAILiveRecognitionSession:
 
     def pause(self) -> None:
         self._accept_audio.clear()
+        self._report_input_level(0.0)
         capture_thread = self._capture_thread
         if capture_thread is not None and capture_thread is not threading.current_thread():
             capture_thread.join(timeout=2)
@@ -1289,6 +1357,7 @@ class OpenAILiveRecognitionSession:
         self._closed = True
         self._closing.set()
         self._accept_audio.clear()
+        self._report_input_level(0.0)
         capture_thread = self._capture_thread
         if capture_thread is not None and capture_thread is not threading.current_thread():
             capture_thread.join(timeout=2)
@@ -1321,11 +1390,19 @@ class ResilientRecognitionSession:
         self._fallback_factory = fallback_factory
         self._active = primary
         self._using_fallback = False
-        self._notify = notify or (lambda message: print(message, file=sys.stderr))
+        self._notify = notify or _notify_console
 
     @property
     def provider_name(self) -> str:
         return getattr(self._active, "provider_name", "Azure Speech")
+
+    def prepare(self) -> None:
+        try:
+            prepare = getattr(self._active, "prepare", None)
+            if callable(prepare):
+                prepare()
+        except BaseException as exc:
+            self._switch_to_fallback(exc, start=False)
 
     def _switch_to_fallback(self, error: BaseException, *, start: bool) -> None:
         if self._using_fallback:
@@ -1365,10 +1442,20 @@ class ResilientRecognitionSession:
         self._active.close()
 
 
-def create_recognition_session(settings: Settings, speech: SpeechService) -> Any:
+def create_recognition_session(
+    settings: Settings,
+    speech: SpeechService,
+    *,
+    on_input_level: Callable[[float], None] | None = None,
+    notify: Callable[[str], None] | None = None,
+) -> Any:
+    report = notify or _notify_console
     provider = settings.transcription_provider
     if provider in {"azure", "azure_speech"}:
-        recognition = ContinuousRecognitionSession(speech)
+        recognition = ContinuousRecognitionSession(
+            speech,
+            on_input_level=on_input_level,
+        )
         recognition.provider_name = "Azure Speech"
         return recognition
     if provider not in {"azure_openai", "openai"}:
@@ -1393,30 +1480,41 @@ def create_recognition_session(settings: Settings, speech: SpeechService) -> Any
         missing = [] if settings.openai_api_key else ["OPENAI_API_KEY"]
 
     if missing:
-        print(
+        report(
             "\nGPT Live is not fully configured (missing "
             + ", ".join(missing)
-            + "); using Azure Speech STT.",
-            file=sys.stderr,
+            + "); using Azure Speech STT."
         )
-        recognition = ContinuousRecognitionSession(speech)
+        recognition = ContinuousRecognitionSession(
+            speech,
+            on_input_level=on_input_level,
+        )
         recognition.provider_name = "Azure Speech fallback"
         return recognition
 
     try:
-        primary = OpenAILiveRecognitionSession(settings)
-    except VoiceDemoError as exc:
-        print(
-            f"\nCould not initialize GPT Live ({exc}); using Azure STT.",
-            file=sys.stderr,
+        primary = OpenAILiveRecognitionSession(
+            settings,
+            on_input_level=on_input_level,
         )
-        recognition = ContinuousRecognitionSession(speech)
+    except VoiceDemoError as exc:
+        report(
+            f"\nCould not initialize GPT Live ({exc}); using Azure STT."
+        )
+        recognition = ContinuousRecognitionSession(
+            speech,
+            on_input_level=on_input_level,
+        )
         recognition.provider_name = "Azure Speech fallback"
         return recognition
 
     return ResilientRecognitionSession(
         primary,
-        lambda: ContinuousRecognitionSession(speech),
+        lambda: ContinuousRecognitionSession(
+            speech,
+            on_input_level=on_input_level,
+        ),
+        notify=report,
     )
 
 

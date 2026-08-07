@@ -20,6 +20,7 @@ from app import (
     extract_sources,
     language_instruction,
     is_passive_acknowledgement,
+    microphone_activity_level,
     openai_realtime_transcription_url,
     openai_transcription_session_update,
     pop_complete_sentences,
@@ -150,13 +151,27 @@ class FakeContinuousSpeechService:
 
 
 class FakeRecognitionSession:
-    def __init__(self, name, *, fail_start=False, fail_next=False):
+    def __init__(
+        self,
+        name,
+        *,
+        fail_prepare=False,
+        fail_start=False,
+        fail_next=False,
+    ):
         self.provider_name = name
+        self.fail_prepare = fail_prepare
         self.fail_start = fail_start
         self.fail_next = fail_next
+        self.prepares = 0
         self.starts = 0
         self.pauses = 0
         self.closed = 0
+
+    def prepare(self):
+        self.prepares += 1
+        if self.fail_prepare:
+            raise RuntimeError("prepare failed")
 
     def start(self):
         self.starts += 1
@@ -366,6 +381,17 @@ class AppTests(unittest.TestCase):
         self.assertFalse(completed.clear)
         self.assertIsNotNone(completed.speech_ended_at)
 
+    def test_microphone_activity_is_flat_below_threshold_and_scaled_above_it(self):
+        self.assertEqual(
+            microphone_activity_level(pcm_frame(449), rms_threshold=450),
+            0.0,
+        )
+        audible = microphone_activity_level(pcm_frame(1800), rms_threshold=450)
+        loud = microphone_activity_level(pcm_frame(8000), rms_threshold=450)
+        self.assertGreater(audible, 0.12)
+        self.assertGreater(loud, audible)
+        self.assertLessEqual(loud, 1.0)
+
     def test_gpt_live_completed_event_returns_transcript_and_locale(self):
         settings = Settings(
             speech_key="speech-key",
@@ -418,6 +444,17 @@ class AppTests(unittest.TestCase):
         self.assertEqual(fallback.starts, 1)
         self.assertEqual(session.provider_name, "Azure Speech")
         self.assertIn("Switching this session to Azure STT", notices[0])
+
+    def test_resilient_recognizer_prepares_connection_before_listening(self):
+        primary = FakeRecognitionSession("GPT Live")
+        fallback = FakeRecognitionSession("Azure Speech")
+        session = ResilientRecognitionSession(primary, lambda: fallback)
+
+        session.prepare()
+
+        self.assertEqual(primary.prepares, 1)
+        self.assertEqual(primary.starts, 0)
+        self.assertEqual(session.provider_name, "GPT Live")
 
     def test_clean_for_speech(self):
         text = "**Answer** [1] — [Read more](https://example.com) https://extra.test"
@@ -552,7 +589,11 @@ class AppTests(unittest.TestCase):
 
     def test_continuous_recognition_pauses_and_drops_playback_audio(self):
         speech = FakeContinuousSpeechService()
-        session = ContinuousRecognitionSession(speech)
+        activity_levels = []
+        session = ContinuousRecognitionSession(
+            speech,
+            on_input_level=activity_levels.append,
+        )
         recognized = ns(
             result=ns(
                 reason=FakeRecognitionSdk.ResultReason.RecognizedSpeech,
@@ -593,6 +634,8 @@ class AppTests(unittest.TestCase):
         session.close()
         self.assertEqual(speech.recognizer.starts, 2)
         self.assertEqual(speech.recognizer.stops, 2)
+        self.assertIn(0.65, activity_levels)
+        self.assertEqual(activity_levels[-1], 0.0)
 
     def test_pop_complete_sentences_keeps_streaming_remainder(self):
         chunks, remainder = pop_complete_sentences(

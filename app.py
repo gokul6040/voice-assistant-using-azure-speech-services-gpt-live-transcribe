@@ -942,6 +942,7 @@ class ContinuousRecognitionSession:
         *,
         sounddevice_module: Any = None,
         on_input_level: Callable[[float], None] | None = None,
+        on_transcript_delta: Callable[[str, str], None] | None = None,
     ):
         self.speech_service = speech_service
         self.speechsdk = speech_service.speechsdk
@@ -963,6 +964,7 @@ class ContinuousRecognitionSession:
             180,
         )
         self._on_input_level = on_input_level
+        self._on_transcript_delta = on_transcript_delta
         self._results: queue.Queue[RecognizedUtterance | BaseException] = queue.Queue()
         self._accept_results = threading.Event()
         self._capture_stop = threading.Event()
@@ -974,6 +976,9 @@ class ContinuousRecognitionSession:
         self._speech_started_at: float | None = None
         self._speech_ended_at: float | None = None
 
+        recognizing_signal = getattr(self.recognizer, "recognizing", None)
+        if recognizing_signal is not None:
+            recognizing_signal.connect(self._on_recognizing)
         self.recognizer.recognized.connect(self._on_recognized)
         self.recognizer.canceled.connect(self._on_canceled)
         self.recognizer.speech_start_detected.connect(self._on_speech_start_detected)
@@ -987,6 +992,26 @@ class ContinuousRecognitionSession:
         except Exception:
             # A visual callback must never interrupt speech recognition.
             pass
+
+    def _report_transcript(self, text: str, locale: str) -> None:
+        if self._on_transcript_delta is None:
+            return
+        try:
+            self._on_transcript_delta(text.strip(), locale)
+        except Exception:
+            # Display-only transcription must never interrupt recognition.
+            pass
+
+    def _on_recognizing(self, event: Any) -> None:
+        if not self._accept_results.is_set():
+            return
+        transcript = (getattr(event.result, "text", "") or "").strip()
+        if not transcript:
+            return
+        detected = self.speechsdk.AutoDetectSourceLanguageResult(event.result).language
+        if detected not in SUPPORTED_LANGUAGES:
+            detected = detect_transcript_locale(transcript)
+        self._report_transcript(transcript, detected)
 
     def prepare(self) -> None:
         """Azure Speech is prepared when the recognizer is constructed."""
@@ -1084,6 +1109,8 @@ class ContinuousRecognitionSession:
                 )
             )
             return
+
+        self._report_transcript(transcript, detected)
 
         transcript_received_at = time.perf_counter()
         with self._timing_lock:
@@ -1186,6 +1213,7 @@ class OpenAILiveRecognitionSession:
         websocket_module: Any = None,
         sounddevice_module: Any = None,
         on_input_level: Callable[[float], None] | None = None,
+        on_transcript_delta: Callable[[str, str], None] | None = None,
     ):
         self.settings = settings
         if settings.transcription_provider == "azure_openai":
@@ -1239,6 +1267,7 @@ class OpenAILiveRecognitionSession:
         self.websocket_module = websocket_module
         self.sounddevice_module = sounddevice_module
         self._on_input_level = on_input_level
+        self._on_transcript_delta = on_transcript_delta
         self._results: queue.Queue[RecognizedUtterance | BaseException] = queue.Queue()
         self._accept_audio = threading.Event()
         self._closing = threading.Event()
@@ -1270,6 +1299,15 @@ class OpenAILiveRecognitionSession:
             self._on_input_level(max(0.0, min(1.0, level)))
         except Exception:
             # A visual callback must never interrupt microphone capture.
+            pass
+
+    def _report_transcript(self, text: str, locale: str) -> None:
+        if self._on_transcript_delta is None:
+            return
+        try:
+            self._on_transcript_delta(text.strip(), locale)
+        except Exception:
+            # Display-only transcription must never interrupt microphone capture.
             pass
 
     def _record_error(self, error: BaseException) -> None:
@@ -1378,7 +1416,10 @@ class OpenAILiveRecognitionSession:
             item_id = str(event.get("item_id") or "current")
             delta = str(event.get("delta") or "")
             if delta:
-                self._partials.setdefault(item_id, []).append(delta)
+                partials = self._partials.setdefault(item_id, [])
+                partials.append(delta)
+                partial = "".join(partials).strip()
+                self._report_transcript(partial, detect_transcript_locale(partial))
             return
 
         if event_type != "conversation.item.input_audio_transcription.completed":
@@ -1389,6 +1430,8 @@ class OpenAILiveRecognitionSession:
         if not transcript:
             transcript = "".join(self._partials.get(item_id, [])).strip()
         self._partials.pop(item_id, None)
+        transcript_locale = detect_transcript_locale(transcript)
+        self._report_transcript(transcript, transcript_locale)
 
         with self._state_lock:
             if not self._awaiting_completion:
@@ -1415,7 +1458,7 @@ class OpenAILiveRecognitionSession:
         self._results.put(
             RecognizedUtterance(
                 transcript=transcript,
-                locale=detect_transcript_locale(transcript),
+                locale=transcript_locale,
                 timing=timing,
             )
         )
@@ -1640,6 +1683,7 @@ def create_recognition_session(
     speech: SpeechService,
     *,
     on_input_level: Callable[[float], None] | None = None,
+    on_transcript_delta: Callable[[str, str], None] | None = None,
     notify: Callable[[str], None] | None = None,
 ) -> Any:
     report = notify or _notify_console
@@ -1648,6 +1692,7 @@ def create_recognition_session(
         recognition = ContinuousRecognitionSession(
             speech,
             on_input_level=on_input_level,
+            on_transcript_delta=on_transcript_delta,
         )
         recognition.provider_name = "Azure Speech"
         return recognition
@@ -1681,6 +1726,7 @@ def create_recognition_session(
         recognition = ContinuousRecognitionSession(
             speech,
             on_input_level=on_input_level,
+            on_transcript_delta=on_transcript_delta,
         )
         recognition.provider_name = "Azure Speech fallback"
         return recognition
@@ -1689,6 +1735,7 @@ def create_recognition_session(
         primary = OpenAILiveRecognitionSession(
             settings,
             on_input_level=on_input_level,
+            on_transcript_delta=on_transcript_delta,
         )
     except VoiceDemoError as exc:
         report(
@@ -1697,6 +1744,7 @@ def create_recognition_session(
         recognition = ContinuousRecognitionSession(
             speech,
             on_input_level=on_input_level,
+            on_transcript_delta=on_transcript_delta,
         )
         recognition.provider_name = "Azure Speech fallback"
         return recognition
@@ -1706,6 +1754,7 @@ def create_recognition_session(
         lambda: ContinuousRecognitionSession(
             speech,
             on_input_level=on_input_level,
+            on_transcript_delta=on_transcript_delta,
         ),
         notify=report,
     )

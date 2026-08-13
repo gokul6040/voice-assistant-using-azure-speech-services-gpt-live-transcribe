@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Mic, Square } from 'lucide-react'
+import { BarChart3, Mic, PieChart, Square, Users } from 'lucide-react'
+
+type AgentMode = 'saudi' | 'company'
+
+const AGENT_MODE_STORAGE_KEY = 'turnb.voice-agent-mode'
+
+function storedAgentMode(): AgentMode {
+  try {
+    return window.localStorage.getItem(AGENT_MODE_STORAGE_KEY) === 'company'
+      ? 'company'
+      : 'saudi'
+  } catch {
+    return 'saudi'
+  }
+}
 
 type VoiceState =
   | 'idle'
@@ -18,6 +32,9 @@ interface VoiceSnapshot {
   inputLevel: number
   sessionActive: boolean
   ready: boolean
+  subtitleText: string
+  subtitleSpeaker: 'user' | 'assistant' | null
+  subtitleLocale: string | null
 }
 
 interface StateConfig {
@@ -33,6 +50,9 @@ const INITIAL_SNAPSHOT: VoiceSnapshot = {
   inputLevel: 0,
   sessionActive: false,
   ready: false,
+  subtitleText: '',
+  subtitleSpeaker: null,
+  subtitleLocale: null,
 }
 
 const STATE_CONFIG: Record<VoiceState, StateConfig> = {
@@ -102,7 +122,9 @@ function useVoiceBridge() {
     try {
       const response = await fetch(`/api/session/${command}`, { method: 'POST' })
       if (!response.ok) throw new Error('Voice command failed')
-      setSnapshot((await response.json()) as VoiceSnapshot)
+      const nextSnapshot = (await response.json()) as VoiceSnapshot
+      setSnapshot(nextSnapshot)
+      return nextSnapshot
     } catch {
       setSnapshot((current) => ({
         ...current,
@@ -110,6 +132,7 @@ function useVoiceBridge() {
         detail: 'The local voice service is not responding',
         inputLevel: 0,
       }))
+      return null
     } finally {
       setCommandPending(false)
     }
@@ -222,7 +245,15 @@ function OrbFilaments({ state, inputLevel }: { state: VoiceState; inputLevel: nu
   return <canvas ref={canvasRef} width={920} height={920} className="orb-filaments" aria-hidden="true" />
 }
 
-function AudioWaveform({ state, inputLevel }: { state: VoiceState; inputLevel: number }) {
+function AudioWaveform({
+  state,
+  inputLevel,
+  agentMode,
+}: {
+  state: VoiceState
+  inputLevel: number
+  agentMode: AgentMode
+}) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const stateRef = useRef(state)
   const levelRef = useRef(inputLevel)
@@ -250,11 +281,19 @@ function AudioWaveform({ state, inputLevel }: { state: VoiceState; inputLevel: n
       const barCount = 92
       const spacing = width / barCount
       const gradient = context.createLinearGradient(0, 0, width, 0)
-      gradient.addColorStop(0, 'rgba(92, 245, 209, .28)')
-      gradient.addColorStop(0.27, 'rgba(100, 255, 217, .94)')
-      gradient.addColorStop(0.58, 'rgba(91, 255, 215, 1)')
-      gradient.addColorStop(0.78, 'rgba(245, 211, 132, .96)')
-      gradient.addColorStop(1, 'rgba(234, 190, 99, .24)')
+      if (agentMode === 'company') {
+        gradient.addColorStop(0, 'rgba(83, 238, 235, .16)')
+        gradient.addColorStop(0.26, 'rgba(90, 249, 244, .78)')
+        gradient.addColorStop(0.5, 'rgba(100, 255, 249, 1)')
+        gradient.addColorStop(0.76, 'rgba(85, 239, 235, .78)')
+        gradient.addColorStop(1, 'rgba(79, 222, 222, .14)')
+      } else {
+        gradient.addColorStop(0, 'rgba(92, 245, 209, .28)')
+        gradient.addColorStop(0.27, 'rgba(100, 255, 217, .94)')
+        gradient.addColorStop(0.58, 'rgba(91, 255, 215, 1)')
+        gradient.addColorStop(0.78, 'rgba(245, 211, 132, .96)')
+        gradient.addColorStop(1, 'rgba(234, 190, 99, .24)')
+      }
 
       context.clearRect(0, 0, width, height)
       context.fillStyle = gradient
@@ -285,6 +324,10 @@ function AudioWaveform({ state, inputLevel }: { state: VoiceState; inputLevel: n
           amplitude = Math.abs(Math.sin(index * 0.44 + phase * 3.2)) * 0.48 * envelope
         } else if (currentState === 'stopping') {
           amplitude = Math.abs(Math.sin(index * 0.25 + phase)) * 0.13 * envelope
+        } else if (currentState === 'idle') {
+          const centerPulse = Math.exp(-Math.pow((index - barCount / 2) / 10.5, 2))
+          amplitude =
+            (0.08 + Math.abs(Math.sin(index * 0.73 + phase * 0.85)) * 0.7) * centerPulse
         }
 
         const barHeight = Math.max(2.4, amplitude * height * 0.74)
@@ -301,7 +344,7 @@ function AudioWaveform({ state, inputLevel }: { state: VoiceState; inputLevel: n
 
     frame = requestAnimationFrame(draw)
     return () => cancelAnimationFrame(frame)
-  }, [])
+  }, [agentMode])
 
   return <canvas ref={canvasRef} width={1000} height={116} className="audio-waveform" aria-hidden="true" />
 }
@@ -358,22 +401,142 @@ function SaudiBackdrop() {
   )
 }
 
+function CompanyBackdrop() {
+  return (
+    <div className="company-backdrop" aria-hidden="true">
+      <div className="company-hud">
+        <BarChart3 />
+        <PieChart />
+        <Users />
+      </div>
+      <div className="company-plinth">
+        <span className="company-wordmark">
+          <span>Turn</span><b>B</b>
+        </span>
+        <span className="company-tagline">
+          Consult D5<sup>TM</sup>
+        </span>
+      </div>
+    </div>
+  )
+}
+
+function AgentSwitcher({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: AgentMode
+  onChange: (mode: AgentMode) => void
+  disabled: boolean
+}) {
+  return (
+    <nav className="agent-switcher" aria-label="Choose an assistant">
+      <button
+        type="button"
+        className={value === 'saudi' ? 'active' : ''}
+        aria-pressed={value === 'saudi'}
+        disabled={disabled}
+        onClick={() => onChange('saudi')}
+      >
+        Saudi Agent
+      </button>
+      <button
+        type="button"
+        className={value === 'company' ? 'active' : ''}
+        aria-pressed={value === 'company'}
+        disabled={disabled}
+        onClick={() => onChange('company')}
+      >
+        Company Agent
+      </button>
+    </nav>
+  )
+}
+
+function SubtitlePanel({ snapshot }: { snapshot: VoiceSnapshot }) {
+  const textRef = useRef<HTMLParagraphElement>(null)
+  const hasSubtitle = Boolean(snapshot.subtitleText)
+  const isArabic = snapshot.subtitleLocale?.toLowerCase().startsWith('ar') ?? false
+
+  useEffect(() => {
+    const element = textRef.current
+    if (element) element.scrollTop = element.scrollHeight
+  }, [snapshot.subtitleText])
+
+  return (
+    <div className={`subtitle-panel ${hasSubtitle ? 'subtitle-panel-visible' : ''}`}>
+      {hasSubtitle ? (
+        <div
+          className={`subtitle-copy subtitle-copy-${snapshot.subtitleSpeaker ?? 'assistant'}`}
+          lang={snapshot.subtitleLocale ?? undefined}
+          dir={isArabic ? 'rtl' : 'ltr'}
+          key={`${snapshot.subtitleSpeaker}-${snapshot.subtitleLocale}`}
+        >
+          <span className="subtitle-context">
+            {snapshot.subtitleSpeaker === 'user' ? 'You said' : 'Assistant'}
+          </span>
+          <div className="subtitle-quotation">
+            <span className="subtitle-quote" aria-hidden="true">“</span>
+            <p ref={textRef}>{snapshot.subtitleText}</p>
+            <span className="subtitle-quote subtitle-quote-close" aria-hidden="true">”</span>
+          </div>
+        </div>
+      ) : (
+        <p className="status-detail">{snapshot.state === 'listening' ? 'Speak now…' : snapshot.detail}</p>
+      )}
+    </div>
+  )
+}
+
 function App() {
   const { snapshot, connected, commandPending, sendCommand } = useVoiceBridge()
-  const config = STATE_CONFIG[snapshot.state]
-  const statusDetail = snapshot.state === 'listening' ? 'Speak now...' : snapshot.detail
+  const [agentMode, setAgentMode] = useState<AgentMode>(storedAgentMode)
+  const [agentSwitchPending, setAgentSwitchPending] = useState(false)
+  const baseConfig = STATE_CONFIG[snapshot.state]
+  const config =
+    agentMode === 'company' && snapshot.state !== 'error'
+      ? { ...baseConfig, color: '#62f5f0', rgb: '98, 245, 240' }
+      : baseConfig
+  const interactionPending = commandPending || agentSwitchPending
   const startDisabled =
-    commandPending || !snapshot.ready || snapshot.sessionActive || snapshot.state === 'starting'
-  const stopDisabled = commandPending || !snapshot.sessionActive || snapshot.state === 'stopping'
+    interactionPending || !snapshot.ready || snapshot.sessionActive || snapshot.state === 'starting'
+  const stopDisabled = interactionPending || !snapshot.sessionActive || snapshot.state === 'stopping'
+
+  const switchAgent = useCallback(
+    async (nextMode: AgentMode) => {
+      if (nextMode === agentMode || interactionPending) return
+
+      setAgentSwitchPending(true)
+      setAgentMode(nextMode)
+      try {
+        window.localStorage.setItem(AGENT_MODE_STORAGE_KEY, nextMode)
+      } catch {
+        // The selected mode still works for this page if storage is unavailable.
+      }
+
+      await sendCommand('stop')
+      setAgentSwitchPending(false)
+    },
+    [agentMode, interactionPending, sendCommand],
+  )
 
   return (
     <main
-      className={`app-shell state-${snapshot.state}`}
+      className={`app-shell mode-${agentMode} state-${snapshot.state}`}
       style={{ '--state-color': config.color, '--state-rgb': config.rgb } as React.CSSProperties}
     >
-      <SaudiBackdrop />
+      {agentMode === 'saudi' ? <SaudiBackdrop /> : <CompanyBackdrop />}
+      <AgentSwitcher
+        value={agentMode}
+        onChange={(mode) => void switchAgent(mode)}
+        disabled={interactionPending}
+      />
       <span className="sr-only" title={snapshot.provider}>
         {connected ? 'Voice system connected' : 'Connecting voice system'}
+      </span>
+      <span className="sr-only" aria-live="polite">
+        {agentMode === 'saudi' ? 'Saudi Agent selected' : 'Company Agent selected'}
       </span>
 
       <section className="voice-stage" aria-live="polite">
@@ -382,10 +545,15 @@ function App() {
         <div className="status-block" key={snapshot.state}>
           <div className="status-ornament" aria-hidden="true">✦</div>
           <h1>{config.title}</h1>
-          <p>{statusDetail}</p>
         </div>
 
-        <AudioWaveform state={snapshot.state} inputLevel={snapshot.inputLevel} />
+        <SubtitlePanel snapshot={snapshot} />
+
+        <AudioWaveform
+          state={snapshot.state}
+          inputLevel={snapshot.inputLevel}
+          agentMode={agentMode}
+        />
 
         <div className="controls">
           <button

@@ -49,6 +49,8 @@ STATE_DETAILS = {
 class BrowserVoiceController:
     """Own the continuous voice session and publish UI-safe state snapshots."""
 
+    _RECOGNITION_CLEANUP_TIMEOUT_SECONDS = 2.5
+
     def __init__(self):
         self._lock = threading.RLock()
         self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
@@ -59,6 +61,7 @@ class BrowserVoiceController:
         self._recognition: Any = None
         self._active_player: StreamingSpeechPlayer | None = None
         self._stop_requested = threading.Event()
+        self._recognition_cleanup_lock = threading.Lock()
         self.shutdown_requested = threading.Event()
         self._ever_connected = False
         self._no_client_since: float | None = None
@@ -71,6 +74,9 @@ class BrowserVoiceController:
             "inputLevel": 0.0,
             "sessionActive": False,
             "ready": False,
+            "subtitleText": "",
+            "subtitleSpeaker": None,
+            "subtitleLocale": None,
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -104,6 +110,29 @@ class BrowserVoiceController:
 
     def set_provider(self, provider: str) -> None:
         self._publish(provider=provider)
+
+    def set_subtitle(
+        self,
+        text: str = "",
+        *,
+        speaker: str | None = None,
+        locale: str | None = None,
+    ) -> None:
+        """Publish the current turn as display-only text for the browser UI."""
+        self._publish(
+            subtitleText=text.strip(),
+            subtitleSpeaker=speaker,
+            subtitleLocale=locale,
+        )
+
+    def set_live_transcript(self, text: str, locale: str) -> None:
+        with self._lock:
+            is_listening = bool(
+                self._snapshot.get("sessionActive")
+                and self._snapshot.get("state") == "listening"
+            )
+        if is_listening:
+            self.set_subtitle(text, speaker="user", locale=locale)
 
     def set_input_level(self, level: float) -> None:
         level = max(0.0, min(1.0, float(level)))
@@ -184,6 +213,7 @@ class BrowserVoiceController:
                 settings,
                 speech,
                 on_input_level=self.set_input_level,
+                on_transcript_delta=self.set_live_transcript,
                 notify=lambda message: self._publish(detail=message.strip()),
             )
             prepare = getattr(recognition, "prepare", None)
@@ -226,14 +256,17 @@ class BrowserVoiceController:
                 return False
             if not self._snapshot.get("ready") or self._recognition is None:
                 return False
-            self._stop_requested.clear()
+            stop_requested = threading.Event()
+            self._stop_requested = stop_requested
             self._snapshot["sessionActive"] = True
             self._worker = threading.Thread(
                 target=self._voice_session_worker,
+                args=(stop_requested,),
                 name="browser-voice-session",
                 daemon=True,
             )
 
+        self.set_subtitle()
         self.set_state("listening")
         self._publish(sessionActive=True, inputLevel=0.0)
         self._worker.start()
@@ -247,18 +280,94 @@ class BrowserVoiceController:
             player = self._active_player
             recognition = self._recognition
         self._stop_requested.set()
-        # Publish feedback before touching SDK cleanup. Azure stop/pause calls
-        # are best-effort and must never delay the visible button response.
+        # Never block the HTTP request thread on a speech SDK stop method.
+        # A daemon interruption unblocks a session that is still entering its
+        # provider start call; the worker later performs the bounded cleanup.
         self.set_input_level(0.0)
         self.set_state("stopping")
         if player is not None:
             player.cancel()
         if recognition is not None:
+            threading.Thread(
+                target=self._interrupt_recognition,
+                args=(recognition,),
+                name="voice-recognition-interrupt",
+                daemon=True,
+            ).start()
+        return True
+
+    def _interrupt_recognition(self, recognition: Any) -> None:
+        with self._recognition_cleanup_lock:
             try:
                 recognition.pause()
             except Exception:
                 pass
+
+    def end_session(self, *, timeout: float = 5.0) -> bool:
+        """Stop the active worker and return only after its memory is cleared."""
+        self.stop_session()
+        with self._lock:
+            worker = self._worker
+            recognition = self._recognition
+
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=max(0.0, timeout))
+
+        worker_running = bool(worker is not None and worker.is_alive())
+        with self._lock:
+            ready = bool(self._snapshot.get("ready"))
+            state = str(self._snapshot.get("state", "idle"))
+            if self._worker is worker:
+                self._worker = None
+                self._active_player = None
+            if worker_running and self._recognition is recognition:
+                self._recognition = None
+                ready = False
+
+        changes: dict[str, Any] = {
+            "sessionActive": False,
+            "inputLevel": 0.0,
+            "subtitleText": "",
+            "subtitleSpeaker": None,
+            "subtitleLocale": None,
+        }
+        if worker_running:
+            changes.update(
+                ready=False,
+                state="starting",
+                detail="Refreshing voice services",
+            )
+        elif ready:
+            changes.update(state="idle", detail=STATE_DETAILS["idle"])
+        elif state not in {"starting", "error"}:
+            changes.update(state="idle", detail=STATE_DETAILS["idle"])
+        self._publish(**changes)
+        if worker_running and not self.shutdown_requested.is_set():
+            self.prepare_async()
         return True
+
+    def _cleanup_recognition(self, recognition: Any, *, close: bool) -> bool:
+        """Run provider cleanup without allowing an SDK hang to trap the UI."""
+        finished = threading.Event()
+
+        def cleanup() -> None:
+            with self._recognition_cleanup_lock:
+                try:
+                    if close:
+                        recognition.close()
+                    else:
+                        recognition.pause()
+                except Exception:
+                    pass
+                finally:
+                    finished.set()
+
+        threading.Thread(
+            target=cleanup,
+            name="voice-recognition-cleanup",
+            daemon=True,
+        ).start()
+        return finished.wait(timeout=self._RECOGNITION_CLEANUP_TIMEOUT_SECONDS)
 
     def shutdown(self) -> None:
         self.shutdown_requested.set()
@@ -273,9 +382,10 @@ class BrowserVoiceController:
             except Exception:
                 pass
 
-    def _voice_session_worker(self) -> None:
+    def _voice_session_worker(self, stop_requested: threading.Event) -> None:
         memory = SessionMemory()
         fatal_error = False
+        cleanup_completed = True
         with self._lock:
             speech = self._speech
             assistant = self._assistant
@@ -285,11 +395,13 @@ class BrowserVoiceController:
                 raise VoiceDemoError("Voice services are not ready.")
             self.set_state("listening")
             recognition.start()
+            if stop_requested.is_set():
+                return
             provider = recognition.provider_name
             self.set_provider(provider)
             self.set_state("listening")
 
-            while not self._stop_requested.is_set():
+            while not stop_requested.is_set():
                 current_provider = recognition.provider_name
                 if current_provider != provider:
                     provider = current_provider
@@ -302,19 +414,27 @@ class BrowserVoiceController:
                     continue
 
                 recognition.pause()
+                if stop_requested.is_set():
+                    break
                 self.set_input_level(0.0)
+                self.set_subtitle(
+                    utterance.transcript,
+                    speaker="user",
+                    locale=utterance.locale,
+                )
                 try:
                     self._answer_turn(
                         speech=speech,
                         assistant=assistant,
                         memory=memory,
                         utterance=utterance,
+                        stop_requested=stop_requested,
                     )
                 except VoiceDemoError as exc:
-                    if not self._stop_requested.is_set():
+                    if not stop_requested.is_set():
                         self.set_state("error", str(exc))
                 except Exception as exc:
-                    if not self._stop_requested.is_set():
+                    if not stop_requested.is_set():
                         self.set_state("error", f"Unexpected error: {exc}")
                         if os.getenv("VOICE_DEMO_DEBUG", "").lower() in {
                             "1",
@@ -323,39 +443,59 @@ class BrowserVoiceController:
                         }:
                             traceback.print_exc()
 
-                if self._stop_requested.is_set():
+                if stop_requested.is_set():
                     break
 
                 recognition.start()
                 provider = recognition.provider_name
                 self.set_provider(provider)
+                self.set_subtitle()
                 self.set_state("listening")
 
         except VoiceDemoError as exc:
-            fatal_error = True
-            self.set_state("error", str(exc))
+            if not stop_requested.is_set():
+                fatal_error = True
+                self.set_state("error", str(exc))
         except Exception as exc:
-            fatal_error = True
-            self.set_state("error", f"Unexpected error: {exc}")
-            if os.getenv("VOICE_DEMO_DEBUG", "").lower() in {"1", "true", "yes"}:
-                traceback.print_exc()
+            if not stop_requested.is_set():
+                fatal_error = True
+                self.set_state("error", f"Unexpected error: {exc}")
+                if os.getenv("VOICE_DEMO_DEBUG", "").lower() in {
+                    "1",
+                    "true",
+                    "yes",
+                }:
+                    traceback.print_exc()
         finally:
             if recognition is not None:
-                try:
-                    if fatal_error:
-                        recognition.close()
-                    else:
-                        recognition.pause()
-                except Exception:
-                    pass
+                cleanup_completed = self._cleanup_recognition(
+                    recognition,
+                    close=fatal_error,
+                )
             memory.clear()
             self.set_input_level(0.0)
+            with self._lock:
+                is_current_worker = self._worker is threading.current_thread()
+                if is_current_worker:
+                    self._worker = None
+                    self._active_player = None
+                if (
+                    is_current_worker
+                    and not cleanup_completed
+                    and self._recognition is recognition
+                ):
+                    self._recognition = None
+            if not is_current_worker:
+                return
             self._publish(sessionActive=False)
-            if fatal_error:
+            if fatal_error or not cleanup_completed:
                 with self._lock:
                     self._recognition = None
                 self._publish(ready=False)
+                if not self.shutdown_requested.is_set():
+                    self.prepare_async()
             elif not self.shutdown_requested.is_set():
+                self.set_subtitle()
                 self.set_state("idle")
 
     def _answer_turn(
@@ -365,6 +505,7 @@ class BrowserVoiceController:
         assistant: WebGroundedAssistant,
         memory: SessionMemory,
         utterance: Any,
+        stop_requested: threading.Event,
     ) -> None:
         transcript = utterance.transcript
         locale = response_locale_for_request(transcript, utterance.locale)
@@ -375,18 +516,25 @@ class BrowserVoiceController:
             self._active_player = player
         player.start()
         speaking_started = False
+        spoken_chunks: list[str] = []
 
         def speak_chunk(chunk: str) -> None:
             nonlocal speaking_started
-            if self._stop_requested.is_set():
+            if stop_requested.is_set():
                 return
+            spoken_chunks.append(chunk.strip())
+            self.set_subtitle(
+                " ".join(part for part in spoken_chunks if part),
+                speaker="assistant",
+                locale=locale,
+            )
             if not speaking_started:
                 speaking_started = True
                 self.set_state("speaking")
             player.submit(chunk)
 
         def observe_stream_event(event_type: str) -> None:
-            if self._stop_requested.is_set():
+            if stop_requested.is_set():
                 return
             if event_type in {
                 "response.web_search_call.in_progress",
@@ -407,7 +555,7 @@ class BrowserVoiceController:
                     history=memory.turns,
                     on_spoken_chunk=speak_chunk,
                     on_stream_event=observe_stream_event,
-                    cancel_event=self._stop_requested,
+                    cancel_event=stop_requested,
                 )
             except BaseException:
                 player.cancel()
@@ -415,16 +563,16 @@ class BrowserVoiceController:
                     player.wait()
                 except VoiceDemoError:
                     pass
-                if self._stop_requested.is_set():
+                if stop_requested.is_set():
                     return
                 raise
 
-            if self._stop_requested.is_set():
+            if stop_requested.is_set():
                 player.cancel()
             else:
                 player.close()
             player.wait()
-            if not self._stop_requested.is_set():
+            if not stop_requested.is_set():
                 memory.add(transcript, reply.spoken_text)
         finally:
             with self._lock:
@@ -483,9 +631,10 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/session/stop":
-            stopping = self.server.controller.stop_session()
+            ended = self.server.controller.end_session()
             self._send_json(
-                {"ok": True, "stopping": stopping, **self.server.controller.snapshot()}
+                {"ok": ended, "ended": ended, **self.server.controller.snapshot()},
+                HTTPStatus.OK if ended else HTTPStatus.SERVICE_UNAVAILABLE,
             )
             return
         if path == "/api/client/closed":

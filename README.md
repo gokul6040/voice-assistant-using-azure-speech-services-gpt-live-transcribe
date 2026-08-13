@@ -1,6 +1,6 @@
 # Multilingual Saudi Voice Assistant
 
-A Windows-friendly Python voice assistant for Arabic, English, and Malayalam. Its local browser interface shows a live microphone-responsive wave while listening, distinct processing and web-search states, and an animated output wave while the assistant speaks. It intentionally does not display conversation transcripts. The original terminal interface remains available.
+A Windows-friendly Python voice assistant for Arabic, English, and Malayalam. Its local browser interface shows a live microphone-responsive wave while listening, distinct processing and web-search states, animated output while the assistant speaks, and turn-by-turn subtitles in the language being spoken. The original terminal interface remains available.
 
 GPT Live Transcribe is the primary speech-to-text engine. The existing Azure Speech recognizer remains an automatic fallback, while Azure Speech still handles text-to-speech. The Azure-hosted language model streams answers and intelligently uses web search only when current information is relevant.
 

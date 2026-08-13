@@ -25,7 +25,7 @@ Local browser UI
   -> closing the browser stops the local application
 ```
 
-The GPT Live session is given the language hints `ar`, `en`, and `ml`, a Saudi-oriented transcription prompt, and low transcription delay. GPT Live Transcribe returns text rather than a detected-language field, so the application selects the answer and TTS locale from the dominant script in the transcript:
+The GPT Live session is given the language hints `ar`, `en`, and `ml`, a Saudi-oriented transcription prompt, and low transcription delay. The application selects the answer and TTS locale from the dominant script in the latest transcript. This transcript-based choice also corrects occasional mismatches in recognizer language metadata:
 
 - `ar-SA` — Arabic, using `ar-SA-ZariyahNeural`
 - `en-US` — English, using `en-US-SerenaMultilingualNeural` with the `friendly` speaking style
@@ -114,6 +114,8 @@ Launch the interactive browser interface:
 
 Select **Start** once and speak naturally. The session keeps listening after every answer until it is ended. The central visual indicates what the assistant is doing:
 
+The compact subtitle beneath the state title shows the recognized speech in its original English, Arabic, or Malayalam script, then follows the assistant's actual TTS playback using word timing when available and sentence timing as a fallback. It keeps only a short rolling window on screen so longer answers do not crowd the interface.
+
 - **Listening** — the green wave remains flat in silence and responds to real microphone activity.
 - **Processing** — a blue animation shows that the response is being prepared.
 - **Searching** — a violet animation appears when current information is being checked.
@@ -129,7 +131,7 @@ Select **End session** to immediately stop listening, cancel any response that i
 
 Press Enter once, wait for `Session started`, and speak. Pause naturally to submit the utterance. The terminal displays which transcription provider is active. The recognizer is paused while the assistant speaks, preventing it from hearing its own output, and resumes afterward without another key press.
 
-The assistant answers directly in a natural conversational style. It does not append unsolicited offers or menus of possible follow-ups. If a question is incomplete, it asks one short clarification. Explicit requests such as “say that in English,” “in Arabic,” or “in Malayalam” switch both the answer language and the Azure TTS voice for that turn.
+The assistant answers directly in a natural conversational style. Each reply follows the language of the latest utterance—English, Arabic, or Malayalam—regardless of languages used earlier in the conversation. It changes language only when that latest utterance explicitly asks, for example, “say that in English,” “in Arabic,” or “in Malayalam”; the answer language and Azure TTS voice switch together for that turn. It does not append unsolicited offers or menus of possible follow-ups. If a question is incomplete, it asks one short clarification.
 
 Press `Q` while listening to end the active session. During an answer, `Q` takes effect after playback. Ending a session clears all temporary conversation memory.
 
@@ -144,6 +146,7 @@ npm run build
 
 ## Behavior and limitations
 
+- The assistant is Saudi-only. It answers requests with a genuine, meaningful connection to Saudi Arabia, including contextual follow-ups, Saudi comparisons, and the effect of wider topics on the Kingdom. It politely declines unrelated requests without searching for or answering their substance.
 - Local speech gating waits for speech, includes short leading audio, and explicitly commits after a natural pause. It reduces unnecessary audio upload and avoids asking the transcription service to identify continuous room silence.
 - GPT Live uses one persistent WebSocket for the voice session, avoiding a new network handshake for every question.
 - If the GPT Live connection or microphone stream fails, the active session switches to Azure Speech STT and continues. Azure TTS is always used in this version.

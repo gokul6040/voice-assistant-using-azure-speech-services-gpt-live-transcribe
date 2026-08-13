@@ -45,6 +45,21 @@ STATE_DETAILS = {
     "error": "The voice service could not complete the request",
 }
 
+SUBTITLE_MAX_CHARACTERS = 96
+
+
+def compact_subtitle(text: str, *, max_characters: int = SUBTITLE_MAX_CHARACTERS) -> str:
+    """Keep the newest spoken text visible without allowing it to dominate the UI."""
+    text = " ".join(str(text).split())
+    if len(text) <= max_characters:
+        return text
+
+    tail = text[-max_characters:]
+    first_space = tail.find(" ")
+    if 0 <= first_space < max_characters // 3:
+        tail = tail[first_space + 1 :]
+    return f"…{tail}"
+
 
 class BrowserVoiceController:
     """Own the continuous voice session and publish UI-safe state snapshots."""
@@ -64,9 +79,12 @@ class BrowserVoiceController:
         self._no_client_since: float | None = None
         self._browser_close_requested_at: float | None = None
         self._last_level_publish = 0.0
+        self._subtitle_epoch = 0
         self._snapshot: dict[str, Any] = {
+            "revision": 0,
             "state": "idle",
             "detail": STATE_DETAILS["idle"],
+            "subtitle": "",
             "provider": "Voice services not started",
             "inputLevel": 0.0,
             "sessionActive": False,
@@ -80,6 +98,7 @@ class BrowserVoiceController:
     def _publish(self, **changes: Any) -> None:
         with self._lock:
             self._snapshot.update(changes)
+            self._snapshot["revision"] = int(self._snapshot.get("revision", 0)) + 1
             snapshot = dict(self._snapshot)
             subscribers = tuple(self._subscribers)
 
@@ -104,6 +123,20 @@ class BrowserVoiceController:
 
     def set_provider(self, provider: str) -> None:
         self._publish(provider=provider)
+
+    def set_subtitle(self, text: str, *, epoch: int | None = None) -> None:
+        with self._lock:
+            if (
+                not self._snapshot.get("sessionActive")
+                or self._stop_requested.is_set()
+                or (epoch is not None and epoch != self._subtitle_epoch)
+            ):
+                return
+            self._publish(subtitle=compact_subtitle(text))
+
+    def _subtitle_epoch_is_current(self, epoch: int) -> bool:
+        with self._lock:
+            return epoch == self._subtitle_epoch
 
     def set_input_level(self, level: float) -> None:
         level = max(0.0, min(1.0, float(level)))
@@ -184,6 +217,7 @@ class BrowserVoiceController:
                 settings,
                 speech,
                 on_input_level=self.set_input_level,
+                on_transcript=self.set_subtitle,
                 notify=lambda message: self._publish(detail=message.strip()),
             )
             prepare = getattr(recognition, "prepare", None)
@@ -227,7 +261,9 @@ class BrowserVoiceController:
             if not self._snapshot.get("ready") or self._recognition is None:
                 return False
             self._stop_requested.clear()
+            self._subtitle_epoch += 1
             self._snapshot["sessionActive"] = True
+            self._snapshot["subtitle"] = ""
             self._worker = threading.Thread(
                 target=self._voice_session_worker,
                 name="browser-voice-session",
@@ -244,12 +280,14 @@ class BrowserVoiceController:
             worker = self._worker
             if worker is None or not worker.is_alive():
                 return False
+            self._subtitle_epoch += 1
             player = self._active_player
             recognition = self._recognition
         self._stop_requested.set()
         # Publish feedback before touching SDK cleanup. Azure stop/pause calls
         # are best-effort and must never delay the visible button response.
         self.set_input_level(0.0)
+        self._publish(subtitle="")
         self.set_state("stopping")
         if player is not None:
             player.cancel()
@@ -350,7 +388,7 @@ class BrowserVoiceController:
                     pass
             memory.clear()
             self.set_input_level(0.0)
-            self._publish(sessionActive=False)
+            self._publish(sessionActive=False, subtitle="")
             if fatal_error:
                 with self._lock:
                     self._recognition = None
@@ -368,21 +406,41 @@ class BrowserVoiceController:
     ) -> None:
         transcript = utterance.transcript
         locale = response_locale_for_request(transcript, utterance.locale)
+        with self._lock:
+            subtitle_epoch = self._subtitle_epoch
+        self.set_subtitle(transcript, epoch=subtitle_epoch)
         self.set_state("thinking")
 
-        player = StreamingSpeechPlayer(speech, locale)
-        with self._lock:
-            self._active_player = player
-        player.start()
         speaking_started = False
 
-        def speak_chunk(chunk: str) -> None:
+        def start_spoken_chunk(_chunk: str) -> None:
             nonlocal speaking_started
-            if self._stop_requested.is_set():
+            if (
+                self._stop_requested.is_set()
+                or not self._subtitle_epoch_is_current(subtitle_epoch)
+            ):
                 return
             if not speaking_started:
                 speaking_started = True
                 self.set_state("speaking")
+
+        def show_spoken_progress(text: str) -> None:
+            if not self._stop_requested.is_set():
+                self.set_subtitle(text, epoch=subtitle_epoch)
+
+        player = StreamingSpeechPlayer(
+            speech,
+            locale,
+            on_chunk_started=start_spoken_chunk,
+            on_chunk_progress=show_spoken_progress,
+        )
+        with self._lock:
+            self._active_player = player
+        player.start()
+
+        def speak_chunk(chunk: str) -> None:
+            if self._stop_requested.is_set():
+                return
             player.submit(chunk)
 
         def observe_stream_event(event_type: str) -> None:

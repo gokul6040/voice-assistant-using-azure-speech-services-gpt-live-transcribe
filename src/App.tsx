@@ -12,8 +12,10 @@ type VoiceState =
   | 'error'
 
 interface VoiceSnapshot {
+  revision: number
   state: VoiceState
   detail: string
+  subtitle: string
   provider: string
   inputLevel: number
   sessionActive: boolean
@@ -27,8 +29,10 @@ interface StateConfig {
 }
 
 const INITIAL_SNAPSHOT: VoiceSnapshot = {
+  revision: 0,
   state: 'idle',
   detail: 'Select Start to begin a voice session',
+  subtitle: '',
   provider: 'Voice services not started',
   inputLevel: 0,
   sessionActive: false,
@@ -80,7 +84,8 @@ function useVoiceBridge() {
     source.onmessage = (event) => {
       if (!active) return
       try {
-        setSnapshot(JSON.parse(event.data) as VoiceSnapshot)
+        const incoming = JSON.parse(event.data) as VoiceSnapshot
+        setSnapshot((current) => (incoming.revision >= current.revision ? incoming : current))
       } catch {
         setConnected(false)
       }
@@ -102,7 +107,8 @@ function useVoiceBridge() {
     try {
       const response = await fetch(`/api/session/${command}`, { method: 'POST' })
       if (!response.ok) throw new Error('Voice command failed')
-      setSnapshot((await response.json()) as VoiceSnapshot)
+      const incoming = (await response.json()) as VoiceSnapshot
+      setSnapshot((current) => (incoming.revision >= current.revision ? incoming : current))
     } catch {
       setSnapshot((current) => ({
         ...current,
@@ -271,6 +277,12 @@ function AudioWaveform({ state, inputLevel }: { state: VoiceState; inputLevel: n
             smoothedLevel *
             (0.58 + Math.abs(Math.sin(index * 0.41 + phase * 5.6)) * 0.72) *
             envelope
+        } else if (currentState === 'idle') {
+          const idleBreath = 0.5 + Math.sin(phase * 1.45) * 0.5
+          amplitude =
+            (0.055 + Math.abs(Math.sin(index * 0.31 + phase * 0.9)) * 0.17) *
+            (0.55 + idleBreath * 0.45) *
+            envelope
         } else if (currentState === 'speaking') {
           amplitude =
             Math.abs(
@@ -361,7 +373,6 @@ function SaudiBackdrop() {
 function App() {
   const { snapshot, connected, commandPending, sendCommand } = useVoiceBridge()
   const config = STATE_CONFIG[snapshot.state]
-  const statusDetail = snapshot.state === 'listening' ? 'Speak now...' : snapshot.detail
   const startDisabled =
     commandPending || !snapshot.ready || snapshot.sessionActive || snapshot.state === 'starting'
   const stopDisabled = commandPending || !snapshot.sessionActive || snapshot.state === 'stopping'
@@ -375,6 +386,9 @@ function App() {
       <span className="sr-only" title={snapshot.provider}>
         {connected ? 'Voice system connected' : 'Connecting voice system'}
       </span>
+      <span className="sr-only" role="status">
+        {snapshot.detail}
+      </span>
 
       <section className="voice-stage" aria-live="polite">
         <Orb state={snapshot.state} inputLevel={snapshot.inputLevel} />
@@ -382,7 +396,9 @@ function App() {
         <div className="status-block" key={snapshot.state}>
           <div className="status-ornament" aria-hidden="true">✦</div>
           <h1>{config.title}</h1>
-          <p>{statusDetail}</p>
+          <p className="live-subtitle" dir="auto">
+            {snapshot.subtitle}
+          </p>
         </div>
 
         <AudioWaveform state={snapshot.state} inputLevel={snapshot.inputLevel} />

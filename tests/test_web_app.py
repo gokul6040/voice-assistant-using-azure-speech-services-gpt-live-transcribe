@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from web_app import BrowserVoiceController
 
@@ -78,6 +78,24 @@ class BrowserVoiceControllerTests(unittest.TestCase):
 
         self.assertFalse(controller.start_session())
         self.assertFalse(controller.snapshot()["sessionActive"])
+
+    def test_end_session_cancels_current_player_and_pauses_recognition(self):
+        controller = BrowserVoiceController()
+        worker = Mock()
+        worker.is_alive.return_value = True
+        player = Mock()
+        recognition = Mock()
+        controller._worker = worker
+        controller._active_player = player
+        controller._recognition = recognition
+        controller._snapshot["sessionActive"] = True
+
+        self.assertTrue(controller.stop_session())
+
+        player.cancel.assert_called_once_with()
+        recognition.pause.assert_called_once_with()
+        self.assertTrue(controller._stop_requested.is_set())
+        self.assertEqual(controller.snapshot()["state"], "stopping")
 
 
 if __name__ == "__main__":

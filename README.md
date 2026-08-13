@@ -28,7 +28,7 @@ Local browser UI
 The GPT Live session is given the language hints `ar`, `en`, and `ml`, a Saudi-oriented transcription prompt, and low transcription delay. GPT Live Transcribe returns text rather than a detected-language field, so the application selects the answer and TTS locale from the dominant script in the transcript:
 
 - `ar-SA` — Arabic, using `ar-SA-ZariyahNeural`
-- `en-US` — English, using `en-US-AvaMultilingualNeural`
+- `en-US` — English, using `en-US-SerenaMultilingualNeural` with the `friendly` speaking style
 - `ml-IN` — Malayalam, using `ml-IN-SobhanaNeural`
 
 ## Requirements
@@ -98,6 +98,7 @@ Optional transcription tuning:
 OPENAI_TRANSCRIPTION_PROMPT=A voice assistant conversation in Saudi Arabia. Speakers may use Saudi Arabic, English, Malayalam, or switch between those languages.
 OPENAI_TRANSCRIPTION_KEYWORDS=company name,product name,person name
 LOCAL_VAD_RMS_THRESHOLD=450
+VISUALIZER_RMS_THRESHOLD=180
 LOCAL_VAD_SILENCE_MS=700
 ```
 
@@ -118,7 +119,7 @@ Select **Start** once and speak naturally. The session keeps listening after eve
 - **Searching** — a violet animation appears when current information is being checked.
 - **Speaking** — an amber waveform moves while Azure Speech plays the answer.
 
-Select **End session** to stop listening and clear the temporary memory while leaving the interface open. Close the browser tab or window to exit the local application itself. A page refresh reconnects automatically.
+Select **End session** to immediately stop listening, cancel any response that is still being generated, stop active speech playback, and clear the temporary memory while leaving the interface open. The next Start begins a completely fresh session. Close the browser tab or window to exit the local application itself. A page refresh reconnects automatically.
 
 ### Terminal interface
 

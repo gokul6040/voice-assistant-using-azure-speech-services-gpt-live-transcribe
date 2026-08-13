@@ -4,6 +4,7 @@ import json
 import mimetypes
 import os
 import queue
+import socket
 import sys
 import threading
 import time
@@ -56,6 +57,7 @@ class BrowserVoiceController:
         self._speech: SpeechService | None = None
         self._assistant: WebGroundedAssistant | None = None
         self._recognition: Any = None
+        self._active_player: StreamingSpeechPlayer | None = None
         self._stop_requested = threading.Event()
         self.shutdown_requested = threading.Event()
         self._ever_connected = False
@@ -108,7 +110,7 @@ class BrowserVoiceController:
         now = time.perf_counter()
         with self._lock:
             previous = float(self._snapshot.get("inputLevel", 0.0))
-            if level > 0.0 and now - self._last_level_publish < 0.035:
+            if level > 0.0 and now - self._last_level_publish < 0.018:
                 return
             if level == 0.0 and previous == 0.0:
                 return
@@ -242,9 +244,20 @@ class BrowserVoiceController:
             worker = self._worker
             if worker is None or not worker.is_alive():
                 return False
+            player = self._active_player
+            recognition = self._recognition
         self._stop_requested.set()
+        # Publish feedback before touching SDK cleanup. Azure stop/pause calls
+        # are best-effort and must never delay the visible button response.
         self.set_input_level(0.0)
         self.set_state("stopping")
+        if player is not None:
+            player.cancel()
+        if recognition is not None:
+            try:
+                recognition.pause()
+            except Exception:
+                pass
         return True
 
     def shutdown(self) -> None:
@@ -298,15 +311,17 @@ class BrowserVoiceController:
                         utterance=utterance,
                     )
                 except VoiceDemoError as exc:
-                    self.set_state("error", str(exc))
+                    if not self._stop_requested.is_set():
+                        self.set_state("error", str(exc))
                 except Exception as exc:
-                    self.set_state("error", f"Unexpected error: {exc}")
-                    if os.getenv("VOICE_DEMO_DEBUG", "").lower() in {
-                        "1",
-                        "true",
-                        "yes",
-                    }:
-                        traceback.print_exc()
+                    if not self._stop_requested.is_set():
+                        self.set_state("error", f"Unexpected error: {exc}")
+                        if os.getenv("VOICE_DEMO_DEBUG", "").lower() in {
+                            "1",
+                            "true",
+                            "yes",
+                        }:
+                            traceback.print_exc()
 
                 if self._stop_requested.is_set():
                     break
@@ -356,6 +371,8 @@ class BrowserVoiceController:
         self.set_state("thinking")
 
         player = StreamingSpeechPlayer(speech, locale)
+        with self._lock:
+            self._active_player = player
         player.start()
         speaking_started = False
 
@@ -383,28 +400,36 @@ class BrowserVoiceController:
                 self.set_state("thinking", "Search complete. Preparing the response")
 
         try:
-            reply = assistant.answer_stream(
-                transcript,
-                locale,
-                history=memory.turns,
-                on_spoken_chunk=speak_chunk,
-                on_stream_event=observe_stream_event,
-            )
-        except BaseException:
-            player.cancel()
             try:
-                player.wait()
-            except VoiceDemoError:
-                pass
-            raise
+                reply = assistant.answer_stream(
+                    transcript,
+                    locale,
+                    history=memory.turns,
+                    on_spoken_chunk=speak_chunk,
+                    on_stream_event=observe_stream_event,
+                    cancel_event=self._stop_requested,
+                )
+            except BaseException:
+                player.cancel()
+                try:
+                    player.wait()
+                except VoiceDemoError:
+                    pass
+                if self._stop_requested.is_set():
+                    return
+                raise
 
-        if self._stop_requested.is_set():
-            player.cancel()
-        else:
-            player.close()
-        player.wait()
-        if not self._stop_requested.is_set():
-            memory.add(transcript, reply.spoken_text)
+            if self._stop_requested.is_set():
+                player.cancel()
+            else:
+                player.close()
+            player.wait()
+            if not self._stop_requested.is_set():
+                memory.add(transcript, reply.spoken_text)
+        finally:
+            with self._lock:
+                if self._active_player is player:
+                    self._active_player = None
 
 
 class VoiceWebServer(ThreadingHTTPServer):
@@ -471,6 +496,10 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
 
     def _stream_events(self) -> None:
         subscriber = self.server.controller.subscribe()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache, no-transform")
@@ -481,6 +510,14 @@ class VoiceRequestHandler(BaseHTTPRequestHandler):
             while not self.server.controller.shutdown_requested.is_set():
                 try:
                     snapshot = subscriber.get(timeout=1.0)
+                    # UI levels are ephemeral. If rendering briefly falls
+                    # behind, send only the freshest reading rather than
+                    # replaying an already-stale waveform backlog.
+                    while True:
+                        try:
+                            snapshot = subscriber.get_nowait()
+                        except queue.Empty:
+                            break
                     payload = json.dumps(snapshot, ensure_ascii=False)
                     self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                 except queue.Empty:

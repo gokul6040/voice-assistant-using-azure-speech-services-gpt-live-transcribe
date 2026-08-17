@@ -1,0 +1,26 @@
+{
+  "cases": [
+    {
+      "id": "turnb-overview",
+      "question": "Tell me about your company.",
+      "expected_route": "company",
+      "expected_document_ids": [
+        "replace-with-approved-turnb-overview-document-id"
+      ]
+    },
+    {
+      "id": "scanb-overview",
+      "question": "What is ScanB?",
+      "expected_route": "company",
+      "expected_document_ids": [
+        "replace-with-approved-scanb-overview-document-id"
+      ]
+    },
+    {
+      "id": "saudi-route",
+      "question": "What is Saudi Vision 2030?",
+      "expected_route": "saudi",
+      "expected_document_ids": []
+    }
+  ]
+}

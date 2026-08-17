@@ -1,0 +1,455 @@
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+
+from app import Settings, WebGroundedAssistant, company_language_instruction
+from company_agent import (
+    RETRIEVAL_MULTI,
+    RETRIEVAL_SINGLE,
+    ROUTE_COMPANY,
+    ROUTE_SAUDI,
+    AzureSearchCompanyRetriever,
+    CompanyTurnPreparer,
+    PreparedCompanyTurn,
+    QuestionRouter,
+    RouteDecision,
+    SearchChunk,
+    format_company_evidence,
+    fuse_ranked_chunks,
+)
+
+
+def ns(**kwargs):
+    return SimpleNamespace(**kwargs)
+
+
+class FakeResponses:
+    def __init__(self, outputs):
+        self.outputs = list(outputs)
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return ns(output_text=self.outputs.pop(0), output=[])
+
+
+class FakeClient:
+    def __init__(self, outputs):
+        self.responses = FakeResponses(outputs)
+
+
+class FakeEmbeddings:
+    def __init__(self, dimensions=3072):
+        self.dimensions = dimensions
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return ns(data=[ns(embedding=[0.01] * self.dimensions)])
+
+
+class FakeSearchClient:
+    def __init__(self, results_by_query, *, delay=0.0):
+        self.results_by_query = results_by_query
+        self.delay = delay
+        self.calls = []
+
+    def search(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.delay:
+            time.sleep(self.delay)
+        return list(self.results_by_query.get(kwargs["search_text"], []))
+
+
+class FakeCompanyPreparer:
+    def __init__(self, prepared):
+        self.prepared = prepared
+        self.calls = []
+
+    def prepare(self, transcript, history, **kwargs):
+        self.calls.append((transcript, history, kwargs))
+        for event in (
+            "company.routing.started",
+            f"company.routing.completed.{self.prepared.route}",
+        ):
+            if kwargs.get("on_event"):
+                kwargs["on_event"](event)
+        return self.prepared
+
+
+class CompanyAgentTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = Settings(
+            speech_key="speech-key",
+            speech_endpoint="https://speech.example.test",
+            speech_region="",
+            azure_openai_api_key="openai-key",
+            azure_openai_endpoint="https://example.openai.azure.com",
+            azure_openai_deployment="gpt-5.4-mini",
+        )
+
+    def test_router_sends_your_company_to_turnb_rag(self):
+        client = FakeClient(
+            [
+                """{
+                    "route": "company",
+                    "subject": "TurnB",
+                    "standalone_query": "Overview of TurnB company",
+                    "retrieval_mode": "single",
+                    "needs_clarification": false,
+                    "clarification_question": "",
+                    "subqueries": []
+                }"""
+            ]
+        )
+        router = QuestionRouter(client, "gpt-5.4-mini")
+
+        decision = router.route("Tell me about your company")
+
+        self.assertEqual(decision.route, ROUTE_COMPANY)
+        self.assertEqual(decision.subject, "TurnB")
+        self.assertEqual(decision.retrieval_mode, RETRIEVAL_SINGLE)
+        self.assertEqual(decision.standalone_query, "Overview of TurnB company")
+        self.assertIn(
+            "Phrases such as \"your company\"",
+            client.responses.calls[0]["instructions"],
+        )
+        route_format = client.responses.calls[0]["text"]["format"]
+        self.assertEqual(route_format["type"], "json_schema")
+        self.assertTrue(route_format["strict"])
+
+    def test_router_uses_multi_query_for_advisory_company_question(self):
+        client = FakeClient(
+            [
+                """{
+                    "route": "company",
+                    "subject": "ScanB",
+                    "standalone_query": "How ScanB helps airport operators",
+                    "retrieval_mode": "multi",
+                    "needs_clarification": false,
+                    "clarification_question": "",
+                    "subqueries": [
+                        "ScanB airport capabilities",
+                        "ScanB airport integration requirements",
+                        "ScanB airport case studies",
+                        "ScanB deployment limitations",
+                        "an extra query that must be removed"
+                    ]
+                }"""
+            ]
+        )
+        router = QuestionRouter(client, "gpt-5.4-mini", max_subqueries=4)
+
+        decision = router.route(
+            "How can this help our airport company?",
+            [ns(user_text="What is ScanB?", assistant_text="A product.", route="company")],
+        )
+
+        self.assertEqual(decision.route, ROUTE_COMPANY)
+        self.assertEqual(decision.retrieval_mode, RETRIEVAL_MULTI)
+        self.assertEqual(len(decision.subqueries), 4)
+        self.assertIn("Recent conversation", client.responses.calls[0]["input"])
+        self.assertIn("in concise English", client.responses.calls[0]["instructions"])
+
+    def test_router_keeps_saudi_as_the_non_company_path(self):
+        client = FakeClient(
+            [
+                '{"route":"saudi","subject":"Riyadh","standalone_query":'
+                '"Weather in Riyadh","retrieval_mode":"multi",'
+                '"needs_clarification":true,"clarification_question":"Why?",'
+                '"subqueries":["ignored"]}'
+            ]
+        )
+        decision = QuestionRouter(client, "gpt-5.4-mini").route(
+            "What is the weather in Riyadh?"
+        )
+
+        self.assertEqual(decision.route, ROUTE_SAUDI)
+        self.assertEqual(decision.retrieval_mode, RETRIEVAL_SINGLE)
+        self.assertFalse(decision.needs_clarification)
+        self.assertEqual(decision.subqueries, ())
+
+    def test_semantic_hybrid_retrieval_uses_large_embedding_k50_and_top10(self):
+        results = {
+            "ScanB airport capabilities": [
+                {
+                    "chunk_id": "chunk-1",
+                    "document_id": "doc-1",
+                    "title": "Approved ScanB overview",
+                    "content": "Approved capability information.",
+                    "product": "ScanB",
+                    "industry": "Airports",
+                    "use_case": "Operations",
+                    "source_name": "Overview",
+                    "source_path": "overview.md",
+                    "@search.score": 0.04,
+                    "@search.reranker_score": 3.7,
+                }
+            ]
+        }
+        search = FakeSearchClient(results)
+        embeddings = FakeEmbeddings()
+        retriever = AzureSearchCompanyRetriever(
+            endpoint="https://turnb.search.windows.net",
+            index_name="turnb-knowledge",
+            api_key="query-key",
+            embedding_client=ns(embeddings=embeddings),
+            embedding_deployment="text-embedding-3-large",
+            semantic_configuration="turnb-semantic",
+            search_client=search,
+        )
+        decision = RouteDecision(
+            route=ROUTE_COMPANY,
+            subject="ScanB",
+            standalone_query="ScanB airport capabilities",
+            retrieval_mode=RETRIEVAL_SINGLE,
+        )
+
+        chunks = retriever.retrieve(decision)
+
+        self.assertEqual([chunk.chunk_id for chunk in chunks], ["chunk-1"])
+        self.assertEqual(embeddings.calls[0]["model"], "text-embedding-3-large")
+        self.assertEqual(embeddings.calls[0]["dimensions"], 3072)
+        call = search.calls[0]
+        self.assertEqual(call["query_type"], "semantic")
+        self.assertEqual(call["semantic_configuration_name"], "turnb-semantic")
+        self.assertEqual(call["top"], 10)
+        self.assertEqual(
+            call["filter"],
+            "status eq 'published' and audience eq 'customer-facing'",
+        )
+        vector = call["vector_queries"][0]
+        self.assertEqual(vector.k_nearest_neighbors, 50)
+        self.assertEqual(vector.fields, "content_vector")
+
+    def test_semantic_score_floor_drops_weak_company_evidence(self):
+        search = FakeSearchClient(
+            {
+                "Unknown ScanB detail": [
+                    {
+                        "chunk_id": "weak",
+                        "document_id": "doc",
+                        "title": "Unrelated",
+                        "content": "An unrelated company statement.",
+                        "@search.reranker_score": 0.4,
+                    }
+                ]
+            }
+        )
+        retriever = AzureSearchCompanyRetriever(
+            endpoint="https://turnb.search.windows.net",
+            index_name="turnb-knowledge",
+            api_key="query-key",
+            embedding_client=ns(embeddings=FakeEmbeddings()),
+            embedding_deployment="text-embedding-3-large",
+            semantic_configuration="turnb-semantic",
+            min_semantic_score=1.0,
+            search_client=search,
+        )
+
+        chunks = retriever.retrieve(
+            RouteDecision(
+                route=ROUTE_COMPANY,
+                subject="ScanB",
+                standalone_query="Unknown ScanB detail",
+                retrieval_mode=RETRIEVAL_SINGLE,
+            )
+        )
+
+        self.assertEqual(chunks, ())
+
+    def test_multi_query_searches_execute_in_parallel_and_preserve_query_order(self):
+        # Exclude the SDK's one-time module import from the concurrency timing.
+        from azure.search.documents.models import VectorizedQuery  # noqa: F401
+
+        queries = ["original", "capabilities", "integration"]
+        search = FakeSearchClient(
+            {
+                query: [
+                    {
+                        "chunk_id": query,
+                        "document_id": query,
+                        "title": query,
+                        "content": f"Evidence for {query}",
+                    }
+                ]
+                for query in queries
+            },
+            delay=0.08,
+        )
+        retriever = AzureSearchCompanyRetriever(
+            endpoint="https://turnb.search.windows.net",
+            index_name="turnb-knowledge",
+            api_key="query-key",
+            embedding_client=ns(embeddings=FakeEmbeddings()),
+            embedding_deployment="text-embedding-3-large",
+            semantic_configuration="turnb-semantic",
+            search_client=search,
+        )
+        decision = RouteDecision(
+            route=ROUTE_COMPANY,
+            subject="ScanB",
+            standalone_query="original",
+            retrieval_mode=RETRIEVAL_MULTI,
+            subqueries=("capabilities", "integration"),
+        )
+
+        started = time.perf_counter()
+        chunks = retriever.retrieve(decision)
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 0.20)
+        self.assertEqual(chunks[0].chunk_id, "original")
+        self.assertEqual({call["search_text"] for call in search.calls}, set(queries))
+
+    def test_fusion_deduplicates_content_and_prefers_document_diversity(self):
+        doc_a = [
+            SearchChunk(f"a-{index}", "doc-a", "A", f"Distinct A evidence {index}")
+            for index in range(5)
+        ]
+        duplicate = SearchChunk("duplicate", "doc-c", "C", "Distinct A evidence 0")
+        doc_b = SearchChunk("b-1", "doc-b", "B", "Distinct B evidence")
+
+        fused = fuse_ranked_chunks(
+            [doc_a, (duplicate, doc_b)],
+            queries=["original", "subquery"],
+            limit=6,
+            max_chunks_per_document=2,
+        )
+
+        self.assertEqual(len(fused), 6)
+        self.assertEqual(len({chunk.content for chunk in fused}), 6)
+        self.assertIn("b-1", [chunk.chunk_id for chunk in fused[:3]])
+        self.assertNotIn("duplicate", [chunk.chunk_id for chunk in fused])
+
+    def test_evidence_format_is_bounded_and_closes_each_block(self):
+        evidence = format_company_evidence(
+            [SearchChunk("c1", "d1", "Title", "x" * 1000)],
+            max_characters=300,
+        )
+
+        self.assertLessEqual(len(evidence), 300)
+        self.assertTrue(evidence.endswith("</company_evidence>"))
+        self.assertIn('"chunk_id": "c1"', evidence)
+
+    def test_company_answer_has_no_web_tool_and_enforces_missing_information(self):
+        prepared = PreparedCompanyTurn(
+            decision=RouteDecision(
+                route=ROUTE_COMPANY,
+                subject="ScanB",
+                standalone_query="Unsupported ScanB claim",
+                retrieval_mode=RETRIEVAL_SINGLE,
+            ),
+            chunks=(
+                SearchChunk(
+                    "chunk-1",
+                    "doc-1",
+                    "Approved",
+                    "ScanB has one approved capability.",
+                ),
+            ),
+        )
+        client = FakeClient(["Only the supported answer."])
+        assistant = WebGroundedAssistant(
+            self.settings,
+            client=client,
+            company_preparer=FakeCompanyPreparer(prepared),
+        )
+
+        reply = assistant.answer("Tell me an unsupported claim", "en-US")
+
+        call = client.responses.calls[0]
+        self.assertNotIn("tools", call)
+        self.assertNotIn("tool_choice", call)
+        self.assertIn("Never invent or estimate numbers", call["instructions"])
+        self.assertIn("do not have enough information", call["instructions"])
+        self.assertIn("ScanB has one approved capability", call["instructions"])
+        self.assertEqual(reply.route, ROUTE_COMPANY)
+        self.assertTrue(reply.company_rag_used)
+        self.assertEqual(reply.retrieved_chunk_ids, ("chunk-1",))
+        self.assertFalse(reply.web_search_used)
+
+    def test_company_clarification_streams_without_search_or_answer_call(self):
+        prepared = PreparedCompanyTurn(
+            decision=RouteDecision(
+                route=ROUTE_COMPANY,
+                subject="ScanB",
+                standalone_query="How ScanB helps the user's company",
+                retrieval_mode=RETRIEVAL_MULTI,
+                needs_clarification=True,
+                clarification_question=(
+                    "What kind of company do you operate, and which process are you "
+                    "trying to improve?"
+                ),
+            )
+        )
+        client = FakeClient([])
+        assistant = WebGroundedAssistant(
+            self.settings,
+            client=client,
+            company_preparer=FakeCompanyPreparer(prepared),
+        )
+        deltas = []
+        spoken = []
+        events = []
+
+        reply = assistant.answer_stream(
+            "How can this help our company?",
+            "en-US",
+            on_text_delta=deltas.append,
+            on_spoken_chunk=spoken.append,
+            on_stream_event=events.append,
+            cancel_event=threading.Event(),
+        )
+
+        self.assertEqual(client.responses.calls, [])
+        self.assertEqual(deltas, [prepared.decision.clarification_question])
+        self.assertEqual(spoken, [prepared.decision.clarification_question])
+        self.assertEqual(reply.route, ROUTE_COMPANY)
+        self.assertFalse(reply.company_rag_used)
+        self.assertEqual(events[0], "company.routing.started")
+
+    def test_company_instruction_never_uses_empty_context_as_permission_to_guess(self):
+        prepared = PreparedCompanyTurn(
+            decision=RouteDecision(
+                route=ROUTE_COMPANY,
+                subject="TurnB",
+                standalone_query="Unknown TurnB detail",
+                retrieval_mode=RETRIEVAL_SINGLE,
+            )
+        )
+
+        instruction = company_language_instruction("en-US", prepared)
+
+        self.assertIn("No relevant approved TurnB evidence", instruction)
+        self.assertIn("do not have enough information", instruction)
+        self.assertIn("Do not fill the gap", instruction)
+
+    def test_no_company_evidence_returns_deterministic_reply_without_answer_model(self):
+        prepared = PreparedCompanyTurn(
+            decision=RouteDecision(
+                route=ROUTE_COMPANY,
+                subject="ScanB",
+                standalone_query="Unknown ScanB detail",
+                retrieval_mode=RETRIEVAL_SINGLE,
+            )
+        )
+        client = FakeClient([])
+        assistant = WebGroundedAssistant(
+            self.settings,
+            client=client,
+            company_preparer=FakeCompanyPreparer(prepared),
+        )
+
+        reply = assistant.answer("Tell me the unknown detail", "en-US")
+
+        self.assertEqual(client.responses.calls, [])
+        self.assertIn("don't have enough information", reply.spoken_text)
+        self.assertEqual(reply.route, ROUTE_COMPANY)
+        self.assertFalse(reply.company_rag_used)
+        self.assertFalse(reply.web_search_used)
+
+
+if __name__ == "__main__":
+    unittest.main()

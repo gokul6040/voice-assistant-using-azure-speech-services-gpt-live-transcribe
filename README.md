@@ -1,8 +1,8 @@
-# Multilingual Saudi Voice Assistant
+# Multilingual Saudi + TurnB/ScanB Voice Assistant
 
 A Windows-friendly Python voice assistant for Arabic, English, and Malayalam. Its local browser interface shows a live microphone-responsive wave while listening, distinct processing and web-search states, and an animated output wave while the assistant speaks. It intentionally does not display conversation transcripts. The original terminal interface remains available.
 
-GPT Live Transcribe is the primary speech-to-text engine. The existing Azure Speech recognizer remains an automatic fallback, while Azure Speech still handles text-to-speech. The Azure-hosted language model streams answers and intelligently uses web search only when current information is relevant.
+GPT Live Transcribe is the primary speech-to-text engine. The existing Azure Speech recognizer remains an automatic fallback, while Azure Speech still handles text-to-speech. A history-aware router sends Saudi-related questions to the existing Saudi assistant and TurnB/ScanB questions to a strictly grounded company RAG path. Saudi answers can use intelligent web search; company answers use only approved Azure AI Search evidence.
 
 ## Architecture
 
@@ -13,7 +13,14 @@ Default microphone (24 kHz mono PCM)
        -> Azure Speech STT fallback if unavailable
   -> transcript-script language selection (Arabic / English / Malayalam)
   -> temporary in-memory conversation history
-  -> Azure OpenAI Responses API + model-routed web_search
+  -> LLM route + query planner
+       -> Saudi path: Azure OpenAI Responses API + model-routed web_search
+       -> TurnB/ScanB path:
+            -> simple question: one hybrid search
+            -> advisory/complex question: up to four parallel searches
+            -> BM25 + text-embedding-3-large vector k=50
+            -> semantic ranker + RRF fusion + document diversity -> top 10
+            -> evidence-only Azure OpenAI answer (no web search)
   -> streaming answer in the user's language
   -> Azure Speech text-to-speech
   -> default speaker
@@ -38,8 +45,11 @@ You need:
 1. An Azure OpenAI/Foundry resource with a `gpt-live-transcribe` deployment, key, and resource endpoint.
 2. An Azure Speech resource and its key plus endpoint (or region), for TTS and STT fallback.
 3. A separate or shared Azure OpenAI resource with a Responses-compatible answer-model deployment and web search enabled.
-4. A working Windows microphone and speaker.
-5. Node.js with npm, used to build the browser interface.
+4. For TurnB/ScanB RAG, an Azure AI Search Basic service with one replica, one partition, and semantic ranker enabled.
+5. A `text-embedding-3-large` deployment in the answer-model Azure OpenAI resource.
+6. Approved, customer-facing TurnB and ScanB documents normalized to UTF-8 Markdown or text.
+7. A working Windows microphone and speaker.
+8. Node.js with npm, used to build the browser interface.
 
 The GPT Live deployment can belong to a different Azure resource than the answer model, so the application keeps their endpoints and keys separate. Do not place keys in source code or commit `.env`.
 
@@ -82,6 +92,20 @@ AZURE_OPENAI_API_KEY=...
 AZURE_OPENAI_ENDPOINT=https://your-openai-resource.openai.azure.com
 AZURE_OPENAI_DEPLOYMENT=gpt-5.4-mini
 
+# TurnB / ScanB RAG
+COMPANY_RAG_ENABLED=1
+AZURE_SEARCH_ENDPOINT=https://your-search-service.search.windows.net
+AZURE_SEARCH_INDEX=turnb-knowledge
+AZURE_SEARCH_API_KEY=... # read-only query key
+AZURE_SEARCH_SEMANTIC_CONFIGURATION=turnb-semantic
+AZURE_SEARCH_VECTOR_DIMENSIONS=3072
+AZURE_SEARCH_VECTOR_K=50
+COMPANY_RAG_TOP_K=10
+COMPANY_MIN_SEMANTIC_SCORE=1.0
+COMPANY_MAX_SUBQUERIES=4
+COMPANY_SEARCH_FILTER=status eq 'published' and audience eq 'customer-facing'
+AZURE_OPENAI_EMBEDDING_DEPLOYMENT=text-embedding-3-large
+
 WEB_SEARCH_COUNTRY=SA
 WEB_SEARCH_CITY=Riyadh
 WEB_SEARCH_REGION=Riyadh
@@ -89,6 +113,8 @@ WEB_SEARCH_TIMEZONE=Asia/Riyadh
 ```
 
 `SPEECH_REGION` can be used instead of `SPEECH_ENDPOINT`. Keep both Azure deployment settings equal to their actual deployment names.
+
+Keep `COMPANY_RAG_ENABLED=0` until Search exists and approved documents have been uploaded. The application remains on its original Saudi path while this flag is disabled. The runtime uses a read-only Search query key; never put a Search admin key in `.env`.
 
 If the Azure GPT Live configuration is missing or its connection fails, the program reports the issue and switches that session to Azure Speech STT. To deliberately use only Azure Speech, set `TRANSCRIPTION_PROVIDER=azure_speech`. A direct OpenAI alternative remains supported with `TRANSCRIPTION_PROVIDER=openai`, `OPENAI_API_KEY`, and `OPENAI_TRANSCRIPTION_MODEL`.
 
@@ -101,6 +127,86 @@ LOCAL_VAD_RMS_THRESHOLD=450
 VISUALIZER_RMS_THRESHOLD=180
 LOCAL_VAD_SILENCE_MS=700
 ```
+
+## Build and recreate TurnB/ScanB Search
+
+The checked-in index schema and scripts make the Search service disposable. Azure AI Search itself cannot be paused: a Basic service is billed while it exists, even when no questions are being asked. Deleting only the Search service stops that fixed service charge. Keep the local schema, source documents, manifest, and vector snapshot so the same index can be restored later.
+
+### First build
+
+1. Sign in with Azure CLI and provision Basic with exactly one replica and one partition:
+
+```powershell
+az login
+.\scripts\deploy_search.ps1 `
+  -SubscriptionId "your-subscription-id" `
+  -ResourceGroup "your-existing-resource-group" `
+  -ServiceName "your-globally-unique-search-name" `
+  -Location "centralindia"
+```
+
+The script enables the standard semantic-ranker plan so the system does not stop after the free 1,000 semantic queries. This is a semantic-feature billing setting; the Search service SKU remains **Basic**. Pass `-SemanticSearchPlan free` during a small test if a hard 1,000 semantic-query monthly cap is acceptable.
+
+2. Put only approved `.md` or `.txt` files in `knowledge/source/`. Copy `knowledge/manifest.example.json` to the ignored `knowledge/manifest.json`, then replace every placeholder and classify every document. No TurnB or ScanB facts are prefilled.
+
+3. Retrieve an admin key temporarily, build embeddings, save the deterministic snapshot, and upload:
+
+```powershell
+$env:TURNB_SEARCH_ADMIN_KEY = az search service admin-key list `
+  --resource-group "your-existing-resource-group" `
+  --search-service-name "your-globally-unique-search-name" `
+  --query primaryKey `
+  --output tsv
+
+.\.venv\Scripts\python.exe .\scripts\index_company_knowledge.py `
+  --search-key $env:TURNB_SEARCH_ADMIN_KEY
+
+Remove-Item Env:TURNB_SEARCH_ADMIN_KEY
+```
+
+The generated `knowledge/processed/turnb-chunks.jsonl` contains both approved text and embeddings. It is ignored by Git because it can contain confidential material. Back it up securely. Once `.env` contains the read-only query key printed by the deployment script, set `COMPANY_RAG_ENABLED=1` and run the application.
+
+4. Before a demo, copy `knowledge/golden_queries.example.json` to the ignored `knowledge/golden_queries.json`, replace its placeholder document IDs, and add representative questions from real users. Run the quality gate:
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\evaluate_company_retrieval.py
+```
+
+It fails on a wrong route or when any expected company document is missing from the final top 10. Tune `COMPANY_MIN_SEMANTIC_SCORE` against this set; `1.0` is a conservative starting value, not a universal guarantee.
+
+### Delete after testing
+
+The guarded delete script checks that both the schema and a non-empty vector snapshot exist, shows the exact resource ID, and requires the exact service name before deleting. It deletes the Search service only, not its resource group, Azure OpenAI deployment, Speech resource, or local files.
+
+```powershell
+.\scripts\destroy_search.ps1 `
+  -SubscriptionId "your-subscription-id" `
+  -ResourceGroup "your-existing-resource-group" `
+  -ServiceName "your-globally-unique-search-name"
+```
+
+Set `COMPANY_RAG_ENABLED=0` while the service does not exist.
+
+### Recreate later without embedding again
+
+Run `deploy_search.ps1` again. When the saved snapshot exists locally, the deployment script automatically restores it into the new index without calling the embedding model. Update the endpoint and printed read-only query key in `.env` afterward. To restore the snapshot manually instead, use:
+
+```powershell
+$env:TURNB_SEARCH_ADMIN_KEY = az search service admin-key list `
+  --resource-group "your-existing-resource-group" `
+  --search-service-name "your-new-or-recreated-search-name" `
+  --query primaryKey `
+  --output tsv
+
+.\.venv\Scripts\python.exe .\scripts\index_company_knowledge.py `
+  --reuse-snapshot `
+  --search-endpoint "https://your-new-or-recreated-search-name.search.windows.net" `
+  --search-key $env:TURNB_SEARCH_ADMIN_KEY
+
+Remove-Item Env:TURNB_SEARCH_ADMIN_KEY
+```
+
+This restore reuses the exact 3,072-dimension vectors and does not call the embedding model. Rebuild the snapshot only when approved source text, metadata, the embedding deployment, or vector dimensions change.
 
 ## Run
 
@@ -146,7 +252,11 @@ npm run build
 
 ## Behavior and limitations
 
-- The assistant is Saudi-only. It answers requests with a genuine, meaningful connection to Saudi Arabia, including contextual follow-ups, Saudi comparisons, and the effect of wider topics on the Kingdom. It politely declines unrelated requests without searching for or answering their substance.
+- Every turn is classified with conversation context. Saudi-related questions use the Saudi path. TurnB, ScanB, “your company,” “your product,” and contextual company-advisory questions use the company path. Mixed questions prefer the company path so company claims remain grounded.
+- TurnB/ScanB retrieval is application-managed agentic retrieval: the planner rewrites contextual questions and decomposes complex advisory questions into at most four focused searches. Each search combines BM25 and a `text-embedding-3-large` vector query (`k=50`), applies Azure semantic ranking, drops candidates below the configurable semantic-score floor, and returns 10 candidates. Reciprocal-rank fusion, duplicate removal, and per-document diversity produce the final top 10 evidence chunks.
+- Simple company questions use one search to limit latency and cost. Questions such as “How can this help our company?” can use multiple parallel searches and may ask one short clarification when the customer’s context is essential.
+- Company generation has no web-search tool. It can use only retrieved, published, customer-facing evidence and user-provided context. If no acceptable evidence is retrieved, a deterministic localized “not enough information” reply bypasses the answer model entirely. If evidence is partial or conflicting, the grounded prompt says so instead of inventing capabilities, prices, customers, ROI, performance, certifications, compatibility, or timelines.
+- The company implementation uses an application-owned planner rather than Azure AI Search's native Knowledge Agent API. This preserves the exact Saudi/company split, explicit top-10 evidence, and current Responses/TTS streaming pipeline while still providing agentic query decomposition.
 - Local speech gating waits for speech, includes short leading audio, and explicitly commits after a natural pause. It reduces unnecessary audio upload and avoids asking the transcription service to identify continuous room silence.
 - GPT Live uses one persistent WebSocket for the voice session, avoiding a new network handshake for every question.
 - If the GPT Live connection or microphone stream fails, the active session switches to Azure Speech STT and continues. Azure TTS is always used in this version.

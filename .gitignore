@@ -53,3 +53,11 @@ Desktop.ini
 
 # Runtime logs
 *.log
+
+# Company knowledge is confidential and snapshots include full source text.
+knowledge/manifest.json
+knowledge/golden_queries.json
+knowledge/source/*
+!knowledge/source/.gitkeep
+knowledge/processed/*
+!knowledge/processed/.gitkeep

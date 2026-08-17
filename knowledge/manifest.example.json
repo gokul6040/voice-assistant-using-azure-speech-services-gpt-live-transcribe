@@ -1,0 +1,21 @@
+{
+  "documents": [
+    {
+      "path": "source/replace-with-approved-turnb-overview.md",
+      "document_id": "turnb-company-overview",
+      "title": "TurnB company overview",
+      "product": "TurnB",
+      "industry": "",
+      "use_case": "company overview",
+      "document_type": "company-overview",
+      "tags": [
+        "TurnB"
+      ],
+      "language": "en",
+      "audience": "customer-facing",
+      "status": "published",
+      "version": "replace-with-approved-version",
+      "last_updated": "2026-08-14T00:00:00Z"
+    }
+  ]
+}

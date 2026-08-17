@@ -1,4 +1,5 @@
 azure-cognitiveservices-speech>=1.45.0,<2.0.0
+azure-search-documents>=11.6.0,<12.0.0
 openai>=1.109.0,<3.0.0
 python-dotenv>=1.0.1,<2.0.0
 sounddevice>=0.5.1,<1.0.0

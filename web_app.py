@@ -446,7 +446,13 @@ class BrowserVoiceController:
         def observe_stream_event(event_type: str) -> None:
             if self._stop_requested.is_set():
                 return
-            if event_type in {
+            if event_type == "company.routing.started":
+                self.set_state("thinking", "Understanding the question")
+            elif event_type == "company.search.started":
+                self.set_state("searching", "Searching TurnB and ScanB knowledge")
+            elif event_type == "company.search.completed" and not speaking_started:
+                self.set_state("thinking", "Knowledge found. Preparing the response")
+            elif event_type in {
                 "response.web_search_call.in_progress",
                 "response.web_search_call.searching",
             }:
@@ -483,7 +489,11 @@ class BrowserVoiceController:
                 player.close()
             player.wait()
             if not self._stop_requested.is_set():
-                memory.add(transcript, reply.spoken_text)
+                memory.add(
+                    transcript,
+                    reply.spoken_text,
+                    route=getattr(reply, "route", "saudi"),
+                )
         finally:
             with self._lock:
                 if self._active_player is player:

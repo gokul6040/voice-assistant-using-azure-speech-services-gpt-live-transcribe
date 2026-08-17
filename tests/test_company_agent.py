@@ -112,12 +112,47 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertEqual(decision.retrieval_mode, RETRIEVAL_SINGLE)
         self.assertEqual(decision.standalone_query, "Overview of TurnB company")
         self.assertIn(
-            "Phrases such as \"your company\"",
+            "\"your company\" when they refer to your own offering",
             client.responses.calls[0]["instructions"],
         )
         route_format = client.responses.calls[0]["text"]["format"]
         self.assertEqual(route_format["type"], "json_schema")
         self.assertTrue(route_format["strict"])
+
+    def test_router_treats_unnamed_case_study_request_as_a_company_question(self):
+        # Regression: "Do you have a case study about reducing margin erosion for a
+        # retailer?" never says TurnB or ScanB, so the router previously sent it to
+        # the Saudi path. The instructions must carry the semantic reasoning that
+        # resolves it -- second-person address means TurnB, and a request for past
+        # work is a portfolio question however the business problem is worded.
+        # The live behaviour is covered by the case-study-margin-erosion golden query.
+        question = "Do you have a case study about reducing margin erosion for a retailer?"
+        client = FakeClient(
+            [
+                """{
+                    "route": "company",
+                    "subject": "TurnB case studies",
+                    "standalone_query": "TurnB case study reducing retail margin erosion",
+                    "retrieval_mode": "single",
+                    "needs_clarification": false,
+                    "clarification_question": "",
+                    "subqueries": []
+                }"""
+            ]
+        )
+        router = QuestionRouter(client, "gpt-5.4-mini")
+
+        decision = router.route(question)
+
+        self.assertEqual(decision.route, ROUTE_COMPANY)
+        instructions = client.responses.calls[0]["instructions"]
+        self.assertIn("You speak as TurnB's own assistant", instructions)
+        self.assertIn(
+            "never by whether the words \"TurnB\" or \"ScanB\" appear", instructions
+        )
+        self.assertIn("case study", instructions)
+        self.assertIn("margin erosion", instructions)
+        self.assertIn(question, client.responses.calls[0]["input"])
 
     def test_router_uses_multi_query_for_advisory_company_question(self):
         client = FakeClient(
@@ -170,7 +205,7 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertFalse(decision.needs_clarification)
         self.assertEqual(decision.subqueries, ())
 
-    def test_semantic_hybrid_retrieval_uses_large_embedding_k50_and_top10(self):
+    def test_semantic_hybrid_retrieval_uses_large_embedding_k50_and_fetch20(self):
         results = {
             "ScanB airport capabilities": [
                 {
@@ -214,7 +249,10 @@ class CompanyAgentTests(unittest.TestCase):
         call = search.calls[0]
         self.assertEqual(call["query_type"], "semantic")
         self.assertEqual(call["semantic_configuration_name"], "turnb-semantic")
-        self.assertEqual(call["top"], 10)
+        # Each subquery fetches a deeper pool than the final fused top_k of 10 so
+        # RRF can still credit a chunk that narrowly misses one subquery's own
+        # ranking -- see AzureSearchCompanyRetriever.search_fetch_k.
+        self.assertEqual(call["top"], 20)
         self.assertEqual(
             call["filter"],
             "status eq 'published' and audience eq 'customer-facing'",

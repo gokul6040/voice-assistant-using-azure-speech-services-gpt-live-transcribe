@@ -71,6 +71,9 @@ class SearchChunk:
     use_case: str = ""
     source_name: str = ""
     source_path: str = ""
+    section_path: str = ""
+    section_id: str = ""
+    claim_type: str = ""
     semantic_score: float | None = None
     search_score: float | None = None
     supporting_queries: tuple[str, ...] = ()
@@ -126,15 +129,40 @@ def _history_text(history: Sequence[Any], *, limit: int = 6) -> str:
 
 ROUTER_INSTRUCTIONS = """You are the mandatory first-stage router for a voice assistant.
 
+You speak as TurnB's own assistant. When the user says "you" or "your", they are
+addressing TurnB itself, not a neutral third party.
+
 The assistant has exactly two subject routes:
-- company: TurnB, the company; ScanB, a TurnB product; TurnB or ScanB services,
-  capabilities, use cases, deployment, integration, suitability, pricing, company
-  information, or contextual follow-ups about them. Phrases such as "your company"
-  and "your product" refer to TurnB and ScanB. Questions asking how "this" can help
-  "our company" are company questions when this refers to TurnB or ScanB.
+- company: anything whose answer must come from TurnB's own knowledge of itself —
+  TurnB the company; ScanB, its product; their services, capabilities, technology,
+  industries, deployment, integration, suitability, pricing, security, people,
+  history, and the work they have delivered; plus contextual follow-ups about any
+  of those.
 - saudi: genuine Saudi Arabia subjects, greetings, conversation controls, and any
   request that is neither about TurnB nor ScanB. The downstream Saudi policy decides
   whether a non-company request is in scope.
+
+Decide the route by meaning, never by whether the words "TurnB" or "ScanB" appear.
+Apply these principles:
+- Because you speak as TurnB, a question about what you offer, do, know, support,
+  have built, have delivered, or have experience with is a company question even
+  when the company is never named. The same holds for "this", "it", "your product",
+  and "your company" when they refer to your own offering.
+- A request for evidence of past work — a case study, project, example, reference,
+  client engagement, demo, or pilot — is an ask about TurnB's own portfolio whenever
+  it is addressed to you, no matter how the underlying business problem is worded.
+  Such a request may name only an industry outcome, such as margin erosion,
+  stockouts, aged stock, order cancellations, forecast accuracy, customer churn, or
+  manual reporting effort, and remain a company question, because it is asking
+  whether you have done that work.
+- A business or operational problem framed as something you could help with, have
+  solved before, or have capability in is a company question. The same problem asked
+  as a neutral request for general knowledge, with no reference to you, is not.
+
+Decisive test when a request is genuinely ambiguous: could it be answered only from
+TurnB's own approved material about itself, its products, and its delivered work?
+If yes, route company. If it instead needs knowledge of the outside world — Saudi
+Arabia, public events, general definitions — route saudi.
 
 Company takes priority for a request involving both Saudi Arabia and TurnB or ScanB.
 Use recent history to resolve pronouns and omitted subjects, but do not let an older
@@ -305,6 +333,12 @@ class AzureSearchCompanyRetriever:
         self.vector_dimensions = vector_dimensions
         self.vector_k = vector_k
         self.top_k = top_k
+        # Fetch a deeper pool per subquery than the final fused result count.
+        # Multi-query fusion (RRF) rewards evidence that appears across several
+        # subquery rankings; a chunk that narrowly misses one subquery's own
+        # top-k never gets the chance to accumulate that cross-query support,
+        # even when it is exactly the evidence a multi-part question needs.
+        self.search_fetch_k = max(top_k * 2, 20)
         self.min_semantic_score = max(0.0, min_semantic_score)
         self.search_filter = search_filter.strip()
         self.max_chunks_per_document = max(1, max_chunks_per_document)
@@ -365,16 +399,18 @@ class AzureSearchCompanyRetriever:
             "use_case",
             "source_name",
             "source_path",
+            "section_path",
+            "section_id",
+            "claim_type",
         ]
         results = self.search_client.search(
             search_text=query,
             vector_queries=[vector_query],
             query_type="semantic",
             semantic_configuration_name=self.semantic_configuration,
-            query_language="en-us",
             filter=self.search_filter or None,
             select=select_fields,
-            top=self.top_k,
+            top=self.search_fetch_k,
         )
 
         chunks: list[SearchChunk] = []
@@ -407,6 +443,15 @@ class AzureSearchCompanyRetriever:
                     ).strip(),
                     source_path=str(
                         _value(result, "source_path", "") or ""
+                    ).strip(),
+                    section_path=str(
+                        _value(result, "section_path", "") or ""
+                    ).strip(),
+                    section_id=str(
+                        _value(result, "section_id", "") or ""
+                    ).strip(),
+                    claim_type=str(
+                        _value(result, "claim_type", "") or ""
                     ).strip(),
                     semantic_score=semantic_score,
                     search_score=_optional_float(
@@ -531,14 +576,14 @@ def fuse_ranked_chunks(
     selected: list[SearchChunk] = []
     deferred: list[_FusedChunk] = []
     for item in ordered:
-        document_id = item.chunk.document_id or item.chunk.chunk_id
+        diversity_key = item.chunk.section_id or item.chunk.document_id or item.chunk.chunk_id
         fingerprint = " ".join(item.chunk.content.casefold().split())
         if fingerprint in content_fingerprints:
             continue
-        if document_counts[document_id] >= max_chunks_per_document:
+        if document_counts[diversity_key] >= max_chunks_per_document:
             deferred.append(item)
             continue
-        document_counts[document_id] += 1
+        document_counts[diversity_key] += 1
         content_fingerprints.add(fingerprint)
         selected.append(
             SearchChunk(
@@ -588,7 +633,10 @@ def format_company_evidence(
             "industry": chunk.industry,
             "use_case": chunk.use_case,
             "source_name": chunk.source_name,
+            "section_path": chunk.section_path,
         }
+        if chunk.claim_type:
+            metadata["claim_type"] = chunk.claim_type
         prefix = (
             "<company_evidence metadata="
             + json.dumps(metadata, ensure_ascii=False)

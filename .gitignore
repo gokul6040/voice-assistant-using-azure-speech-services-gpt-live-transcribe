@@ -22,6 +22,7 @@ __pycache__/
 .pytest_cache/
 .coverage
 .coverage.*
+coverage.xml
 htmlcov/
 .tox/
 .nox/
@@ -40,11 +41,17 @@ dist/
 
 # Browser interface
 node_modules/
+dist-ssr/
+.vite/
+*.local
 
 # Editors
 .idea/
 .vscode/
 *.code-workspace
+
+# Claude Code local overrides; shared .claude/settings.json stays tracked.
+.claude/settings.local.json
 
 # Windows and macOS
 Thumbs.db
@@ -61,3 +68,12 @@ knowledge/source/*
 !knowledge/source/.gitkeep
 knowledge/processed/*
 !knowledge/processed/.gitkeep
+
+# Retrieval and evaluation outputs quote the knowledge base verbatim, so they
+# carry the same confidentiality as the sources above. The .example.json files
+# hold only placeholders and stay tracked.
+golden_results*.json
+_golden_results*.json
+*-eval-results.json
+eval-output/
+*chunks*.jsonl

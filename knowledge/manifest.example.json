@@ -15,7 +15,22 @@
       "audience": "customer-facing",
       "status": "published",
       "version": "replace-with-approved-version",
-      "last_updated": "2026-08-14T00:00:00Z"
+      "last_updated": "2026-08-14T00:00:00Z",
+      "section_overrides": [
+        {
+          "path": ["ReplaceWithTopLevelHeading"],
+          "product": "ReplaceWithProductIfDifferent",
+          "document_type": "replace-with-content-category"
+        },
+        {
+          "path": ["ReplaceWithTopLevelHeading", "ReplaceWithNestedHeading"],
+          "claim_type": "impact-claim"
+        },
+        {
+          "path": ["ReplaceWithListLikeHeading"],
+          "merge_siblings": true
+        }
+      ]
     }
   ]
 }

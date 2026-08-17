@@ -102,19 +102,19 @@ def main() -> int:
 
         expected_ids = {
             str(value).strip()
-            for value in case.get("expected_document_ids", [])
+            for value in case.get("expected_section_ids", [])
             if str(value).strip()
         }
         if not expected_ids:
-            print(f"FAIL {case_id}: company case has no expected_document_ids")
+            print(f"FAIL {case_id}: company case has no expected_section_ids")
             failures += 1
             continue
         chunks = retriever.retrieve(decision)
-        retrieved_ids = {chunk.document_id for chunk in chunks}
+        retrieved_ids = {chunk.section_id for chunk in chunks}
         missing_ids = expected_ids - retrieved_ids
         if missing_ids:
             print(
-                f"FAIL {case_id}: missing expected documents {sorted(missing_ids)}; "
+                f"FAIL {case_id}: missing expected sections {sorted(missing_ids)}; "
                 f"retrieved {sorted(retrieved_ids)}"
             )
             failures += 1

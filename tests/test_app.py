@@ -22,6 +22,7 @@ from app import (
     conversation_input,
     detect_transcript_locale,
     extract_sources,
+    fast_greeting_reply,
     language_instruction,
     is_passive_acknowledgement,
     microphone_activity_level,
@@ -915,6 +916,117 @@ class AppTests(unittest.TestCase):
                 "timezone": "Asia/Riyadh",
             },
         )
+
+    def test_greeting_only_utterances_return_locally_without_model_calls(self):
+        class FailingCompanyPreparer:
+            def prepare(self, *_args, **_kwargs):
+                raise AssertionError("a greeting must bypass the company router")
+
+        examples = {
+            "Hi!": "Hello!",
+            "Hello": "Hello!",
+            "Hey": "Hello!",
+            "Hi there": "Hello!",
+            "Hello there!": "Hello!",
+            "Hey there...": "Hello!",
+            "Greetings": "Hello!",
+            "Good morning.": "Good morning!",
+            "Morning": "Good morning!",
+            "Good afternoon": "Good afternoon!",
+            "Good evening": "Good evening!",
+            "നമസ്കാരം!": "നമസ്കാരം!",
+            "Namaskaram": "Namaskaram!",
+            "مرحبا": "مرحبًا!",
+            "مرحباً": "مرحبًا!",
+            "أهلا": "أهلًا!",
+            "أهلاً": "أهلًا!",
+            "أهلاً وسهلاً": "أهلًا وسهلًا!",
+            "هلا!": "هلا!",
+            "السلام عليكم": "وعليكم السلام!",
+            "السَّلَامُ عَلَيْكُمْ": "وعليكم السلام!",
+            "السلام عليكم ورحمة الله": "وعليكم السلام ورحمة الله!",
+            "السلام عليكم ورحمة الله وبركاته": (
+                "وعليكم السلام ورحمة الله وبركاته!"
+            ),
+            "صباح الخير": "صباح النور!",
+            "مساء الخير": "مساء النور!",
+            "مــرحــبــا": "مرحبًا!",
+        }
+        client = FakeClient([])
+        assistant = WebGroundedAssistant(
+            self.settings,
+            client=client,
+            company_preparer=FailingCompanyPreparer(),
+        )
+
+        for transcript, expected in examples.items():
+            with self.subTest(transcript=transcript):
+                reply = assistant.answer(transcript, detect_transcript_locale(transcript))
+                self.assertEqual(reply.spoken_text, expected)
+                self.assertEqual(reply.route, "saudi")
+                self.assertFalse(reply.web_search_used)
+
+        self.assertEqual(client.responses.calls, [])
+
+    def test_fast_greeting_match_does_not_capture_a_real_request(self):
+        real_requests = (
+            "Hi, tell me about ScanB",
+            "What does marhaba mean?",
+            "مرحبا، ما هي عاصمة السعودية؟",
+            "السلام عليكم، ما هي خدمات ScanB؟",
+            "ماذا تعني كلمة مرحبا؟",
+            "صباح الخير، ما حالة الطقس في الرياض؟",
+        )
+        for transcript in real_requests:
+            with self.subTest(transcript=transcript):
+                self.assertIsNone(fast_greeting_reply(transcript))
+
+    def test_arabic_streaming_greeting_bypasses_router_and_answer_stream(self):
+        class FailingCompanyPreparer:
+            def prepare(self, *_args, **_kwargs):
+                raise AssertionError("an Arabic greeting must bypass the router")
+
+        client = FakeStreamingClient([], None)
+        assistant = WebGroundedAssistant(
+            self.settings,
+            client=client,
+            company_preparer=FailingCompanyPreparer(),
+        )
+        spoken_chunks = []
+
+        reply = assistant.answer_stream(
+            "السلام عليكم ورحمة الله وبركاته",
+            "ar-SA",
+            on_spoken_chunk=spoken_chunks.append,
+        )
+
+        self.assertEqual(
+            reply.spoken_text,
+            "وعليكم السلام ورحمة الله وبركاته!",
+        )
+        self.assertEqual(spoken_chunks, [reply.spoken_text])
+        self.assertEqual(client.responses.calls, [])
+
+    def test_streaming_greeting_emits_tts_immediately_without_opening_stream(self):
+        client = FakeStreamingClient([], None)
+        assistant = WebGroundedAssistant(self.settings, client=client)
+        text_deltas = []
+        spoken_chunks = []
+        stream_events = []
+
+        reply = assistant.answer_stream(
+            "നമസ്കാരം",
+            "ml-IN",
+            on_text_delta=text_deltas.append,
+            on_spoken_chunk=spoken_chunks.append,
+            on_stream_event=stream_events.append,
+        )
+
+        self.assertEqual(reply.spoken_text, "നമസ്കാരം!")
+        self.assertEqual(text_deltas, ["നമസ്കാരം!"])
+        self.assertEqual(spoken_chunks, ["നമസ്കാരം!"])
+        self.assertEqual(stream_events, ["response.fast_greeting"])
+        self.assertEqual(client.responses.calls, [])
 
     def test_session_memory_is_added_to_follow_up_input_and_cleared(self):
         memory = SessionMemory(max_turns=2)

@@ -540,8 +540,24 @@ def _optional_float(value: Any) -> float | None:
 @dataclass
 class _FusedChunk:
     chunk: SearchChunk
-    score: float = 0.0
+    rrf_score: float = 0.0
+    max_semantic_score: float | None = None
     queries: list[str] = field(default_factory=list)
+
+    @property
+    def score(self) -> float:
+        """Combine semantic relevance with a bounded cross-query RRF bonus.
+
+        Azure's semantic reranker is the strongest indication that a chunk answers
+        one particular query facet.  Raw RRF alone can over-promote broad chunks
+        that occur in every result list and push a highly relevant specialist out
+        of the final evidence set.  Keeping semantic relevance primary while adding
+        the much smaller RRF value preserves both facet coverage and repeated-query
+        support.  When semantic scores are unavailable, this falls back to RRF.
+        """
+        if self.max_semantic_score is None:
+            return self.rrf_score
+        return self.max_semantic_score + self.rrf_score
 
 
 def fuse_ranked_chunks(
@@ -551,14 +567,19 @@ def fuse_ranked_chunks(
     limit: int = 10,
     max_chunks_per_document: int = 3,
 ) -> tuple[SearchChunk, ...]:
-    """Fuse subquery rankings with weighted RRF and keep document diversity."""
+    """Fuse semantic relevance and weighted RRF while keeping evidence diversity."""
     fused: dict[str, _FusedChunk] = {}
     for list_index, chunks in enumerate(ranked_lists):
         query = queries[list_index] if list_index < len(queries) else ""
         query_weight = 1.25 if list_index == 0 else 1.0
         for rank, chunk in enumerate(chunks, start=1):
             entry = fused.setdefault(chunk.chunk_id, _FusedChunk(chunk=chunk))
-            entry.score += query_weight / (60.0 + rank)
+            entry.rrf_score += query_weight / (60.0 + rank)
+            if chunk.semantic_score is not None and (
+                entry.max_semantic_score is None
+                or chunk.semantic_score > entry.max_semantic_score
+            ):
+                entry.max_semantic_score = chunk.semantic_score
             if query and query not in entry.queries:
                 entry.queries.append(query)
 
@@ -566,7 +587,10 @@ def fuse_ranked_chunks(
         fused.values(),
         key=lambda item: (
             item.score,
-            item.chunk.semantic_score if item.chunk.semantic_score is not None else -1.0,
+            item.max_semantic_score
+            if item.max_semantic_score is not None
+            else -1.0,
+            item.rrf_score,
             item.chunk.search_score if item.chunk.search_score is not None else -1.0,
         ),
         reverse=True,
@@ -589,6 +613,7 @@ def fuse_ranked_chunks(
             SearchChunk(
                 **{
                     **item.chunk.__dict__,
+                    "semantic_score": item.max_semantic_score,
                     "supporting_queries": tuple(item.queries),
                     "fused_score": item.score,
                 }
@@ -610,6 +635,7 @@ def fuse_ranked_chunks(
             SearchChunk(
                 **{
                     **item.chunk.__dict__,
+                    "semantic_score": item.max_semantic_score,
                     "supporting_queries": tuple(item.queries),
                     "fused_score": item.score,
                 }

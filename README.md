@@ -17,9 +17,9 @@ Default microphone (24 kHz mono PCM)
        -> Saudi path: Azure OpenAI Responses API + model-routed web_search
        -> TurnB/ScanB path:
             -> simple question: one hybrid search
-            -> advisory/complex question: up to four parallel searches
+            -> advisory/complex question: standalone + up to four parallel subqueries
             -> BM25 + text-embedding-3-large vector k=50
-            -> semantic ranker + RRF fusion + document diversity -> top 10
+            -> semantic relevance + weighted RRF + evidence diversity -> top 10
             -> evidence-only Azure OpenAI answer (no web search)
   -> streaming answer in the user's language
   -> Azure Speech text-to-speech
@@ -252,8 +252,9 @@ npm run build
 
 ## Behavior and limitations
 
-- Every turn is classified with conversation context. Saudi-related questions use the Saudi path. TurnB, ScanB, “your company,” “your product,” and contextual company-advisory questions use the company path. Mixed questions prefer the company path so company claims remain grounded.
-- TurnB/ScanB retrieval is application-managed agentic retrieval: the planner rewrites contextual questions and decomposes complex advisory questions into at most four focused searches. Each search combines BM25 and a `text-embedding-3-large` vector query (`k=50`), applies Azure semantic ranking, drops candidates below the configurable semantic-score floor, and returns 10 candidates. Reciprocal-rank fusion, duplicate removal, and per-document diversity produce the final top 10 evidence chunks.
+- Every non-greeting turn is classified with conversation context. Saudi-related questions use the Saudi path. TurnB, ScanB, “your company,” “your product,” and contextual company-advisory questions use the company path. Mixed questions prefer the company path so company claims remain grounded.
+- Greeting-only utterances such as “hi,” “namaskaram,” “مرحبا,” and “السلام عليكم” use a deterministic local response before routing. This avoids both model calls and starts TTS immediately; greetings followed by a real request still use the normal routed path.
+- TurnB/ScanB retrieval is application-managed agentic retrieval: the planner rewrites contextual questions and decomposes complex advisory questions into a standalone query plus at most four focused subqueries. Each search combines BM25 and a `text-embedding-3-large` vector query (`k=50`), applies Azure semantic ranking, drops candidates below the configurable semantic-score floor, and fetches a 20-candidate fusion pool. Each chunk's strongest semantic relevance remains the primary final-ranking signal, with weighted reciprocal-rank fusion adding a smaller cross-query-support bonus. Exact duplicate removal and section-aware evidence diversity then produce the final top 10 evidence chunks.
 - Simple company questions use one search to limit latency and cost. Questions such as “How can this help our company?” can use multiple parallel searches and may ask one short clarification when the customer’s context is essential.
 - Company generation has no web-search tool. It can use only retrieved, published, customer-facing evidence and user-provided context. If no acceptable evidence is retrieved, a deterministic localized “not enough information” reply bypasses the answer model entirely. If evidence is partial or conflicting, the grounded prompt says so instead of inventing capabilities, prices, customers, ROI, performance, certifications, compatibility, or timelines.
 - The company implementation uses an application-owned planner rather than Azure AI Search's native Knowledge Agent API. This preserves the exact Saudi/company split, explicit top-10 evidence, and current Responses/TTS streaming pipeline while still providing agentic query decomposition.

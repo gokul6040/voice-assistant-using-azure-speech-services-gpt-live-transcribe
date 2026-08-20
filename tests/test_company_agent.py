@@ -361,6 +361,54 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertIn("b-1", [chunk.chunk_id for chunk in fused[:3]])
         self.assertNotIn("duplicate", [chunk.chunk_id for chunk in fused])
 
+    def test_fusion_keeps_strong_facet_evidence_over_repeated_generic_chunks(self):
+        generic_chunks = [
+            SearchChunk(
+                f"generic-{index}",
+                "overview",
+                "Overview",
+                f"Broad product overview {index}",
+                semantic_score=1.8 - (index * 0.05),
+            )
+            for index in range(4)
+        ]
+        impact = SearchChunk(
+            "impact",
+            "product",
+            "Impact",
+            "Documented product impact figures.",
+            semantic_score=2.7,
+        )
+        case_studies = [
+            SearchChunk(
+                f"case-{index}",
+                f"case-doc-{index}",
+                f"Case {index}",
+                f"Specialist retail case study {index}",
+                semantic_score=2.6 - (index * 0.05),
+            )
+            for index in range(3)
+        ]
+
+        fused = fuse_ranked_chunks(
+            [
+                [*generic_chunks, impact],
+                [*generic_chunks, impact],
+                [generic_chunks[0], *case_studies, *generic_chunks[1:]],
+                [*generic_chunks, impact],
+            ],
+            queries=["original", "impact", "case studies", "interpretation"],
+            limit=5,
+            max_chunks_per_document=3,
+        )
+
+        selected_ids = {chunk.chunk_id for chunk in fused}
+        self.assertEqual(
+            selected_ids,
+            {"impact", "case-0", "case-1", "case-2", "generic-0"},
+        )
+        self.assertGreater(fused[0].fused_score, fused[-1].fused_score)
+
     def test_evidence_format_is_bounded_and_closes_each_block(self):
         evidence = format_company_evidence(
             [SearchChunk("c1", "d1", "Title", "x" * 1000)],

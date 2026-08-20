@@ -346,6 +346,87 @@ class AssistantReply:
     retrieved_chunk_ids: tuple[str, ...] = ()
 
 
+def _normalize_fast_phrase(text: str) -> str:
+    """Normalize a short spoken phrase without losing Malayalam vowel signs."""
+    words: list[str] = []
+    current: list[str] = []
+    for character in unicodedata.normalize("NFKC", text).casefold():
+        category = unicodedata.category(character)
+        if character == "\u0640" or (
+            category.startswith("M") and "\u0600" <= character <= "\u06ff"
+        ):
+            # Arabic vowel marks and elongation are optional in transcripts.
+            continue
+        if character.isalnum() or category.startswith("M"):
+            current.append(character)
+        elif current:
+            words.append("".join(current))
+            current = []
+    if current:
+        words.append("".join(current))
+    return " ".join(words)
+
+
+_FAST_GREETING_REPLIES = {
+    # English greetings.
+    "hi": "Hello!",
+    "hello": "Hello!",
+    "hey": "Hello!",
+    "hiya": "Hello!",
+    "hi there": "Hello!",
+    "hello there": "Hello!",
+    "hey there": "Hello!",
+    "greetings": "Hello!",
+    "good morning": "Good morning!",
+    "morning": "Good morning!",
+    "good afternoon": "Good afternoon!",
+    "afternoon": "Good afternoon!",
+    "good evening": "Good evening!",
+    "evening": "Good evening!",
+    # Malayalam greetings, including common Latin-script transcriptions.
+    "നമസ്കാരം": "നമസ്കാരം!",
+    "ഹലോ": "ഹലോ!",
+    "ഹായ്": "ഹായ്!",
+    "സുപ്രഭാതം": "സുപ്രഭാതം!",
+    "namaskaram": "Namaskaram!",
+    "namaskaaram": "Namaskaram!",
+    # Arabic and common Latin-script transcriptions.
+    "مرحبا": "مرحبًا!",
+    "اهلا": "أهلًا!",
+    "أهلا": "أهلًا!",
+    "إهلا": "أهلًا!",
+    "اهلا وسهلا": "أهلًا وسهلًا!",
+    "أهلا وسهلا": "أهلًا وسهلًا!",
+    "هلا": "هلا!",
+    "السلام عليكم": "وعليكم السلام!",
+    "السلام عليكم ورحمة الله": "وعليكم السلام ورحمة الله!",
+    "السلام عليكم ورحمة الله وبركاته": "وعليكم السلام ورحمة الله وبركاته!",
+    "صباح الخير": "صباح النور!",
+    "مساء الخير": "مساء النور!",
+    "marhaba": "Marhaba!",
+    "ahlan": "Ahlan!",
+    "salam alaikum": "Wa alaikum assalam!",
+    "assalamu alaikum": "Wa alaikum assalam!",
+    "as salamu alaikum": "Wa alaikum assalam!",
+    "assalamu alaykum": "Wa alaikum assalam!",
+    "as salamu alaykum": "Wa alaikum assalam!",
+}
+
+
+def fast_greeting_reply(transcript: str) -> AssistantReply | None:
+    """Return a local reply for an exact greeting, avoiding two model calls."""
+    text = _FAST_GREETING_REPLIES.get(_normalize_fast_phrase(transcript))
+    if text is None:
+        return None
+    return AssistantReply(
+        display_text=text,
+        spoken_text=text,
+        sources=(),
+        web_search_used=False,
+        route=ROUTE_SAUDI,
+    )
+
+
 @dataclass(frozen=True)
 class ConversationTurn:
     user_text: str
@@ -2380,6 +2461,10 @@ class WebGroundedAssistant:
         *,
         history: Sequence[ConversationTurn] = (),
     ) -> AssistantReply:
+        greeting_reply = fast_greeting_reply(transcript)
+        if greeting_reply is not None:
+            return greeting_reply
+
         prepared = self._prepare_turn(transcript, history)
         if prepared is not None:
             direct_reply = self._direct_company_reply(prepared, locale)
@@ -2400,6 +2485,18 @@ class WebGroundedAssistant:
         cancel_event: threading.Event | None = None,
     ) -> AssistantReply:
         """Stream display text and emit cleaned, complete sentences for TTS."""
+        greeting_reply = fast_greeting_reply(transcript)
+        if greeting_reply is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise VoiceDemoError("The response was cancelled.")
+            if on_stream_event:
+                on_stream_event("response.fast_greeting")
+            if on_text_delta:
+                on_text_delta(greeting_reply.display_text)
+            if on_spoken_chunk:
+                on_spoken_chunk(greeting_reply.spoken_text)
+            return greeting_reply
+
         prepared = self._prepare_turn(
             transcript,
             history,

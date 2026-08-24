@@ -78,58 +78,389 @@ const PARTICLES = [
   ['93%', '21%', '0.9s', '5.3s'],
 ] as const
 
+const BROWSER_VAD_RMS_THRESHOLD = 0.015
+const BROWSER_VAD_SILENCE_MS = 700
+
 function useVoiceBridge() {
   const [snapshot, setSnapshot] = useState<VoiceSnapshot>(INITIAL_SNAPSHOT)
   const [connected, setConnected] = useState(false)
   const [commandPending, setCommandPending] = useState(false)
+  const sessionIdRef = useRef(crypto.randomUUID())
+  const peerRef = useRef<RTCPeerConnection | null>(null)
+  const mediaRef = useRef<MediaStream | null>(null)
+  const dataChannelRef = useRef<RTCDataChannel | null>(null)
+  const responseAbortRef = useRef<AbortController | null>(null)
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null)
+  const analyserContextRef = useRef<AudioContext | null>(null)
+  const analyserFrameRef = useRef(0)
+  const processingRef = useRef(false)
+  const activeRef = useRef(false)
+  const partialsRef = useRef(new Map<string, string>())
+  const speechDetectedRef = useRef(false)
+  const silenceStartedRef = useRef(0)
+
+  const updateSnapshot = useCallback((changes: Partial<VoiceSnapshot>) => {
+    setSnapshot((current) => ({
+      ...current,
+      ...changes,
+      revision: current.revision + 1,
+    }))
+  }, [])
+
+  const responseError = async (response: Response) => {
+    try {
+      const payload = (await response.json()) as { detail?: string; error?: string }
+      return payload.detail || payload.error || `Request failed (${response.status})`
+    } catch {
+      return `Request failed (${response.status})`
+    }
+  }
+
+  const setMicrophoneEnabled = useCallback((enabled: boolean) => {
+    mediaRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = enabled
+    })
+  }, [])
+
+  const playAudio = useCallback(
+    (encodedAudio: string, mimeType: string, subtitle: string) =>
+      new Promise<void>((resolve, reject) => {
+        if (!activeRef.current) {
+          resolve()
+          return
+        }
+        const binary = atob(encodedAudio)
+        const bytes = new Uint8Array(binary.length)
+        for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+        const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }))
+        const audio = new Audio(url)
+        activeAudioRef.current = audio
+        updateSnapshot({
+          state: 'speaking',
+          detail: 'Playing the response',
+          subtitle,
+          inputLevel: 0,
+        })
+        const finish = () => {
+          URL.revokeObjectURL(url)
+          if (activeAudioRef.current === audio) activeAudioRef.current = null
+          resolve()
+        }
+        audio.onended = finish
+        audio.onerror = () => {
+          URL.revokeObjectURL(url)
+          if (activeAudioRef.current === audio) activeAudioRef.current = null
+          reject(new Error('The synthesized audio could not be played'))
+        }
+        void audio.play().catch(() => {
+          URL.revokeObjectURL(url)
+          if (activeAudioRef.current === audio) activeAudioRef.current = null
+          reject(new Error('The browser blocked synthesized audio playback'))
+        })
+      }),
+    [updateSnapshot],
+  )
+
+  const finishListeningTurn = useCallback(() => {
+    processingRef.current = false
+    if (!activeRef.current) return
+    setMicrophoneEnabled(true)
+    updateSnapshot({
+      state: 'listening',
+      detail: 'Speak naturally',
+      subtitle: '',
+      inputLevel: 0,
+    })
+  }, [setMicrophoneEnabled, updateSnapshot])
+
+  const processTranscript = useCallback(
+    async (transcript: string) => {
+      transcript = transcript.trim()
+      if (!transcript || !activeRef.current || processingRef.current) return
+      processingRef.current = true
+      setMicrophoneEnabled(false)
+      updateSnapshot({
+        state: 'thinking',
+        detail: 'Preparing a response',
+        subtitle: transcript,
+        inputLevel: 0,
+      })
+
+      const controller = new AbortController()
+      responseAbortRef.current = controller
+      let playback = Promise.resolve()
+      try {
+        const response = await fetch('/api/respond', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: sessionIdRef.current, transcript }),
+          signal: controller.signal,
+        })
+        if (!response.ok) throw new Error(await responseError(response))
+        if (!response.body) throw new Error('The response stream was empty')
+
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffered = ''
+        let completed = false
+        while (true) {
+          const { value, done } = await reader.read()
+          buffered += decoder.decode(value, { stream: !done })
+          const lines = buffered.split('\n')
+          buffered = lines.pop() || ''
+          for (const line of lines) {
+            if (!line.trim()) continue
+            const event = JSON.parse(line) as {
+              type: string
+              state?: VoiceState
+              detail?: string
+              audio?: string
+              mimeType?: string
+              subtitle?: string
+              message?: string
+            }
+            if (event.type === 'state' && event.state) {
+              updateSnapshot({
+                state: event.state,
+                detail: event.detail || '',
+                ...(event.subtitle !== undefined ? { subtitle: event.subtitle } : {}),
+              })
+            } else if (event.type === 'audio' && event.audio) {
+              playback = playback.then(() =>
+                playAudio(event.audio!, event.mimeType || 'audio/mpeg', event.subtitle || ''),
+              )
+            } else if (event.type === 'complete') {
+              completed = true
+            } else if (event.type === 'error') {
+              throw new Error(event.message || 'The assistant could not complete the response')
+            }
+          }
+          if (done) break
+        }
+        await playback
+        if (!completed && activeRef.current) throw new Error('The response ended unexpectedly')
+        finishListeningTurn()
+      } catch (error) {
+        if (controller.signal.aborted || !activeRef.current) return
+        processingRef.current = false
+        updateSnapshot({
+          state: 'error',
+          detail: error instanceof Error ? error.message : 'The voice service failed',
+          inputLevel: 0,
+        })
+      } finally {
+        if (responseAbortRef.current === controller) responseAbortRef.current = null
+      }
+    },
+    [finishListeningTurn, playAudio, setMicrophoneEnabled, updateSnapshot],
+  )
+
+  const startLevelMeter = useCallback(
+    (stream: MediaStream) => {
+      const context = new AudioContext()
+      const source = context.createMediaStreamSource(stream)
+      const analyser = context.createAnalyser()
+      analyser.fftSize = 512
+      analyser.smoothingTimeConstant = 0.45
+      source.connect(analyser)
+      analyserContextRef.current = context
+      const samples = new Float32Array(analyser.fftSize)
+      const measure = () => {
+        analyser.getFloatTimeDomainData(samples)
+        let sum = 0
+        for (const sample of samples) sum += sample * sample
+        const rms = Math.sqrt(sum / samples.length)
+        if (activeRef.current && !processingRef.current) {
+          if (rms >= BROWSER_VAD_RMS_THRESHOLD) {
+            speechDetectedRef.current = true
+            silenceStartedRef.current = 0
+          } else if (speechDetectedRef.current) {
+            if (!silenceStartedRef.current) silenceStartedRef.current = performance.now()
+            const channel = dataChannelRef.current
+            if (
+              performance.now() - silenceStartedRef.current >= BROWSER_VAD_SILENCE_MS &&
+              channel?.readyState === 'open'
+            ) {
+              channel.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
+              speechDetectedRef.current = false
+              silenceStartedRef.current = 0
+            }
+          }
+        }
+        const level = activeRef.current && !processingRef.current ? Math.min(1, rms / 0.12) : 0
+        setSnapshot((current) =>
+          current.state === 'listening' && Math.abs(current.inputLevel - level) > 0.01
+            ? { ...current, inputLevel: level, revision: current.revision + 1 }
+            : current,
+        )
+        analyserFrameRef.current = requestAnimationFrame(measure)
+      }
+      analyserFrameRef.current = requestAnimationFrame(measure)
+    },
+    [],
+  )
+
+  const stopLocalMedia = useCallback(() => {
+    responseAbortRef.current?.abort()
+    responseAbortRef.current = null
+    activeAudioRef.current?.pause()
+    activeAudioRef.current = null
+    if (analyserFrameRef.current) cancelAnimationFrame(analyserFrameRef.current)
+    analyserFrameRef.current = 0
+    void analyserContextRef.current?.close()
+    analyserContextRef.current = null
+    dataChannelRef.current?.close()
+    dataChannelRef.current = null
+    peerRef.current?.close()
+    peerRef.current = null
+    mediaRef.current?.getTracks().forEach((track) => track.stop())
+    mediaRef.current = null
+    partialsRef.current.clear()
+    speechDetectedRef.current = false
+    silenceStartedRef.current = 0
+    processingRef.current = false
+  }, [])
 
   useEffect(() => {
-    let active = true
-    const source = new EventSource('/api/events')
-    const notifyClosing = () => navigator.sendBeacon('/api/client/closed')
-
-    source.onopen = () => {
-      if (active) setConnected(true)
+    let mounted = true
+    const endSessionOnPageExit = () => {
+      if (!activeRef.current) return
+      activeRef.current = false
+      const body = new Blob([JSON.stringify({ sessionId: sessionIdRef.current })], {
+        type: 'application/json',
+      })
+      navigator.sendBeacon('/api/session/stop', body)
     }
-    source.onmessage = (event) => {
-      if (!active) return
-      try {
-        const incoming = JSON.parse(event.data) as VoiceSnapshot
-        setSnapshot((current) => (incoming.revision >= current.revision ? incoming : current))
-      } catch {
-        setConnected(false)
-      }
-    }
-    source.onerror = () => {
-      if (active) setConnected(false)
-    }
-    window.addEventListener('pagehide', notifyClosing)
+    window.addEventListener('pagehide', endSessionOnPageExit)
+    void fetch('/health/ready')
+      .then((response) => {
+        if (!response.ok) throw new Error('Voice services are not configured')
+        if (mounted) {
+          setConnected(true)
+          updateSnapshot({ ready: true, provider: 'Azure browser voice services' })
+        }
+      })
+      .catch(() => {
+        if (mounted) setConnected(false)
+      })
 
     return () => {
-      active = false
-      window.removeEventListener('pagehide', notifyClosing)
-      source.close()
+      mounted = false
+      window.removeEventListener('pagehide', endSessionOnPageExit)
+      activeRef.current = false
+      stopLocalMedia()
     }
-  }, [])
+  }, [stopLocalMedia, updateSnapshot])
 
   const sendCommand = useCallback(async (command: 'start' | 'stop') => {
     setCommandPending(true)
     try {
-      const response = await fetch(`/api/session/${command}`, { method: 'POST' })
-      if (!response.ok) throw new Error('Voice command failed')
-      const incoming = (await response.json()) as VoiceSnapshot
-      setSnapshot((current) => (incoming.revision >= current.revision ? incoming : current))
-    } catch {
-      setSnapshot((current) => ({
-        ...current,
-        state: 'error',
-        detail: 'The local voice service is not responding',
+      if (command === 'stop') {
+        activeRef.current = false
+        updateSnapshot({ state: 'stopping', detail: 'Ending the current session', inputLevel: 0 })
+        stopLocalMedia()
+        await fetch('/api/session/stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: sessionIdRef.current }),
+          keepalive: true,
+        })
+        updateSnapshot({
+          state: 'idle',
+          detail: 'Select Start to begin a voice session',
+          subtitle: '',
+          inputLevel: 0,
+          sessionActive: false,
+        })
+        return
+      }
+
+      updateSnapshot({ state: 'starting', detail: 'Requesting microphone access' })
+      const startResponse = await fetch('/api/session/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sessionIdRef.current }),
+      })
+      if (!startResponse.ok) throw new Error(await responseError(startResponse))
+      const started = (await startResponse.json()) as { provider: string }
+
+      const media = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: false,
+      })
+      mediaRef.current = media
+      startLevelMeter(media)
+      const peer = new RTCPeerConnection()
+      peerRef.current = peer
+      peer.addTrack(media.getAudioTracks()[0], media)
+      const channel = peer.createDataChannel('oai-events')
+      dataChannelRef.current = channel
+      channel.onmessage = (message) => {
+        try {
+          const event = JSON.parse(message.data) as {
+            type: string
+            item_id?: string
+            delta?: string
+            transcript?: string
+            error?: { message?: string }
+          }
+          const itemId = event.item_id || 'current'
+          if (event.type === 'conversation.item.input_audio_transcription.delta') {
+            const partial = `${partialsRef.current.get(itemId) || ''}${event.delta || ''}`
+            partialsRef.current.set(itemId, partial)
+            if (!processingRef.current) updateSnapshot({ subtitle: partial })
+          } else if (event.type === 'conversation.item.input_audio_transcription.completed') {
+            partialsRef.current.delete(itemId)
+            void processTranscript(event.transcript || '')
+          } else if (event.type === 'error') {
+            throw new Error(event.error?.message || 'Realtime transcription failed')
+          }
+        } catch (error) {
+          updateSnapshot({
+            state: 'error',
+            detail: error instanceof Error ? error.message : 'Realtime transcription failed',
+            inputLevel: 0,
+          })
+        }
+      }
+
+      const offer = await peer.createOffer()
+      await peer.setLocalDescription(offer)
+      const negotiation = await fetch('/api/realtime/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/sdp', 'X-Session-Id': sessionIdRef.current },
+        body: offer.sdp,
+      })
+      if (!negotiation.ok) throw new Error(await responseError(negotiation))
+      await peer.setRemoteDescription({ type: 'answer', sdp: await negotiation.text() })
+      activeRef.current = true
+      updateSnapshot({
+        state: 'listening',
+        detail: 'Speak naturally',
+        subtitle: '',
+        provider: started.provider,
         inputLevel: 0,
-      }))
+        sessionActive: true,
+      })
+    } catch (error) {
+      activeRef.current = false
+      stopLocalMedia()
+      void fetch('/api/session/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sessionIdRef.current }),
+        keepalive: true,
+      })
+      updateSnapshot({
+        state: 'error',
+        detail: error instanceof Error ? error.message : 'The cloud voice service is not responding',
+        inputLevel: 0,
+        sessionActive: false,
+      })
     } finally {
       setCommandPending(false)
     }
-  }, [])
+  }, [processTranscript, startLevelMeter, stopLocalMedia, updateSnapshot])
 
   return { snapshot, connected, commandPending, sendCommand }
 }

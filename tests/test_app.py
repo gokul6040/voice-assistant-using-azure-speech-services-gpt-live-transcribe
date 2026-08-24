@@ -26,6 +26,7 @@ from app import (
     language_instruction,
     is_passive_acknowledgement,
     microphone_activity_level,
+    normalize_product_names,
     openai_realtime_transcription_url,
     openai_transcription_session_update,
     pop_complete_sentences,
@@ -733,7 +734,12 @@ class AppTests(unittest.TestCase):
         self.assertEqual(transcription["model"], "gpt-live-transcribe")
         self.assertEqual(transcription["languages"], ["ar", "en", "ml"])
         self.assertEqual(transcription["delay"], "low")
-        self.assertEqual(transcription["keywords"], ["Riyadh", "TurnB"])
+        self.assertEqual(
+            transcription["keywords"],
+            ["Riyadh", "TurnB", "ScanB", "MBS", "Mohammed bin Salman", "Vision 2030"],
+        )
+        self.assertIn("TurnB and ScanB are brand names", transcription["prompt"])
+        self.assertIn("MBS means Mohammed bin Salman", transcription["prompt"])
         self.assertNotIn("direct-openai-secret", repr(event))
 
     def test_azure_gpt_live_transcription_configuration(self):
@@ -769,7 +775,48 @@ class AppTests(unittest.TestCase):
         )
         self.assertEqual(transcription["model"], "gpt-live-transcribe")
         self.assertEqual(transcription["languages"], ["ar", "en", "ml"])
+        self.assertEqual(
+            transcription["keywords"],
+            ["TurnB", "ScanB", "MBS", "Mohammed bin Salman", "Vision 2030"],
+        )
+        self.assertIn("TurnB and ScanB are brand names", transcription["prompt"])
         self.assertNotIn("azure-live-secret", repr(event))
+
+    def test_product_name_variants_are_canonicalized_conservatively(self):
+        examples = {
+            "Hi, tell me something about turnbeeee": "Hi, tell me something about TurnB",
+            "What does turn bee offer?": "What does TurnB offer?",
+            "Tell me about turn-b": "Tell me about TurnB",
+            "How does scanbeeee work?": "How does ScanB work?",
+            "Can scan bee help retailers?": "Can ScanB help retailers?",
+            "Tell me something about turn by": "Tell me something about TurnB",
+            "How does turn be work for customers?": "How does TurnB work for customers?",
+            "What is scan both and what services does it offer?": (
+                "What is ScanB and what services does it offer?"
+            ),
+            "Tell me about M. B. S.": "Tell me about MBS.",
+            "Who is Mohammad ben Salman?": "Who is Mohammed bin Salman?",
+            "What is Vision twenty thirty?": "What is Vision 2030?",
+            "Turn by the next street and scan both pages.": (
+                "Turn by the next street and scan both pages."
+            ),
+            "Please turn, be careful, and scan below.": (
+                "Please turn, be careful, and scan below."
+            ),
+        }
+        for transcript, expected in examples.items():
+            with self.subTest(transcript=transcript):
+                self.assertEqual(normalize_product_names(transcript), expected)
+
+    def test_introductions_are_explicitly_treated_as_social_conversation(self):
+        for locale in SUPPORTED_LANGUAGES:
+            instruction = language_instruction(locale)
+            self.assertIn("introduces themselves", instruction)
+            self.assertIn("brief warm acknowledgement", instruction)
+            self.assertIn(
+                "Never ask whether they want the statement rephrased",
+                instruction,
+            )
 
     def test_transcript_script_selects_response_language(self):
         self.assertEqual(detect_transcript_locale("Hello, how are you?"), "en-US")
@@ -1063,6 +1110,23 @@ class AppTests(unittest.TestCase):
         self.assertEqual(sources[1].title, "second.example")
         self.assertTrue(response_used_web_search(response))
 
+    def test_extract_sources_defaults_to_five(self):
+        annotations = [
+            ns(
+                type="url_citation",
+                start_index=index,
+                end_index=index + 1,
+                title=f"Source {index}",
+                url=f"https://example.com/{index}",
+            )
+            for index in range(6)
+        ]
+        response = ns(
+            output=[ns(type="message", content=[ns(annotations=annotations)])]
+        )
+
+        self.assertEqual(len(extract_sources(response)), 5)
+
     def test_answer_allows_intelligent_search_routing(self):
         response = ns(
             output_text="Hello!",
@@ -1079,7 +1143,8 @@ class AppTests(unittest.TestCase):
         self.assertFalse(reply.web_search_used)
         self.assertEqual(reply.spoken_text, "Hello!")
         self.assertEqual(client.responses.calls[0]["tool_choice"], "auto")
-        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "medium"})
+        self.assertNotIn("include", client.responses.calls[0])
+        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "low"})
         self.assertEqual(client.responses.calls[0]["max_output_tokens"], 4800)
         self.assertEqual(
             client.responses.calls[0]["tools"][0]["search_context_size"], "low"
@@ -1242,6 +1307,20 @@ class AppTests(unittest.TestCase):
         memory.clear()
         self.assertEqual(memory.turns, ())
 
+    def test_session_memory_defaults_to_fifteen_turns(self):
+        memory = SessionMemory()
+        for index in range(16):
+            memory.add(f"Question {index}", f"Answer {index}")
+
+        self.assertEqual(len(memory.turns), 15)
+        self.assertEqual(memory.turns[0].user_text, "Question 1")
+
+    def test_session_memory_stores_canonical_product_names(self):
+        memory = SessionMemory()
+        memory.add("Tell me about scan bee", "ScanB is a product.")
+
+        self.assertEqual(memory.turns[0].user_text, "Tell me about ScanB")
+
     def test_answer_sends_existing_session_history(self):
         response = ns(
             output_text="It refers to the previous answer.",
@@ -1383,7 +1462,7 @@ class AppTests(unittest.TestCase):
             ],
         )
         self.assertTrue(reply.web_search_used)
-        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "medium"})
+        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "low"})
 
     def test_streaming_speech_player_preserves_chunk_order(self):
         speech = FakeSpeechService()

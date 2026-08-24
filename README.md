@@ -1,18 +1,18 @@
 # Multilingual Saudi + TurnB/ScanB Voice Assistant
 
-A Windows-friendly Python voice assistant for Arabic, English, and Malayalam. Its local browser interface shows a live microphone-responsive wave while listening, distinct processing and web-search states, and an animated output wave while the assistant speaks. It intentionally does not display conversation transcripts. The original terminal interface remains available.
+A container-ready Python voice assistant for Arabic, English, and Malayalam. Its browser interface captures the user's microphone with WebRTC, shows live voice state, and plays synthesized speech in the browser. The original Windows terminal interface remains available for local use.
 
-GPT Live Transcribe is the primary speech-to-text engine. The existing Azure Speech recognizer remains an automatic fallback, while Azure Speech still handles text-to-speech. A history-aware router sends Saudi-related questions to the existing Saudi assistant and TurnB/ScanB questions to a strictly grounded company RAG path. Saudi answers can use intelligent web search; company answers use only approved Azure AI Search evidence.
+GPT Live Transcribe is the browser speech-to-text engine. The terminal client retains Azure Speech recognition as an automatic fallback, while Azure Speech handles text-to-speech for both clients. A history-aware router sends Saudi-related questions to the existing Saudi assistant and TurnB/ScanB questions to a strictly grounded company RAG path. Saudi answers can use intelligent web search; company answers use only approved Azure AI Search evidence.
 
 ## Architecture
 
 ```text
-Default microphone (24 kHz mono PCM)
-  -> local speech gate (silence is not continuously uploaded)
-  -> Azure OpenAI gpt-live-transcribe persistent WebSocket
-       -> Azure Speech STT fallback if unavailable
+Browser microphone
+  -> WebRTC media connection negotiated by the Python backend
+  -> Azure OpenAI gpt-live-transcribe
+  -> transcript events return to the browser data channel
   -> transcript-script language selection (Arabic / English / Malayalam)
-  -> temporary in-memory conversation history
+  -> per-browser, in-memory conversation history in the container
   -> LLM route + query planner
        -> Saudi path: Azure OpenAI Responses API + model-routed web_search
        -> TurnB/ScanB path:
@@ -22,15 +22,21 @@ Default microphone (24 kHz mono PCM)
             -> semantic relevance + weighted RRF + evidence diversity -> top 10
             -> evidence-only Azure OpenAI answer (no web search)
   -> streaming answer in the user's language
-  -> Azure Speech text-to-speech
-  -> default speaker
+  -> Azure Speech MP3 text-to-speech
+  -> browser speaker
   -> automatically resume listening
 
-Local browser UI
-  <- live state and microphone-level events from Python
+React browser UI
+  <- live state and answer events from FastAPI
   -> Start / End session controls
-  -> closing the browser stops the local application
+
+Azure Container Apps (Sweden Central)
+  -> Linux AMD64, CPU-only
+  -> 1 vCPU / 2 GiB, exactly one always-on replica
+  -> HTTPS ingress on container port 8000
 ```
+
+The production image is a multi-stage build: Node 22 builds the React frontend, then the static bundle is copied into `python:3.11-slim-bookworm`. It intentionally excludes Alpine, CUDA/GPU layers, and full Ubuntu images. Azure keys remain server-side; the browser receives only the WebRTC session response it needs.
 
 The GPT Live session is given the language hints `ar`, `en`, and `ml`, a Saudi-oriented transcription prompt, and low transcription delay. The application selects the answer and TTS locale from the dominant script in the latest transcript. This transcript-based choice also corrects occasional mismatches in recognizer language metadata:
 
@@ -48,8 +54,8 @@ You need:
 4. For TurnB/ScanB RAG, an Azure AI Search Basic service with one replica, one partition, and semantic ranker enabled.
 5. A `text-embedding-3-large` deployment in the answer-model Azure OpenAI resource.
 6. Approved, customer-facing TurnB and ScanB documents normalized to UTF-8 Markdown or text.
-7. A working Windows microphone and speaker.
-8. Node.js with npm, used to build the browser interface.
+7. A modern browser with microphone permission. Hosted browser access requires HTTPS, which Container Apps ingress provides.
+8. Node.js 22 with npm for local frontend builds, or Docker/ACR Build for the complete container build.
 
 The GPT Live deployment can belong to a different Azure resource than the answer model, so the application keeps their endpoints and keys separate. Do not place keys in source code or commit `.env`.
 
@@ -118,15 +124,51 @@ Keep `COMPANY_RAG_ENABLED=0` until Search exists and approved documents have bee
 
 If the Azure GPT Live configuration is missing or its connection fails, the program reports the issue and switches that session to Azure Speech STT. To deliberately use only Azure Speech, set `TRANSCRIPTION_PROVIDER=azure_speech`. A direct OpenAI alternative remains supported with `TRANSCRIPTION_PROVIDER=openai`, `OPENAI_API_KEY`, and `OPENAI_TRANSCRIPTION_MODEL`.
 
+The preceding fallback options apply to the terminal client. The container browser path requires `TRANSCRIPTION_PROVIDER=azure_openai` because browser microphone transport uses Azure OpenAI Realtime WebRTC.
+
 Optional transcription tuning:
 
 ```dotenv
-OPENAI_TRANSCRIPTION_PROMPT=A voice assistant conversation in Saudi Arabia. Speakers may use Saudi Arabic, English, Malayalam, or switch between those languages.
-OPENAI_TRANSCRIPTION_KEYWORDS=company name,product name,person name
+OPENAI_TRANSCRIPTION_PROMPT=A voice assistant conversation in Saudi Arabia. Speakers may use Saudi Arabic, English, Malayalam, or switch between those languages. Preserve these spellings: TurnB, ScanB, MBS, Mohammed bin Salman, and Vision 2030.
+OPENAI_TRANSCRIPTION_KEYWORDS=TurnB,ScanB,MBS,Mohammed bin Salman,Vision 2030
 LOCAL_VAD_RMS_THRESHOLD=450
 VISUALIZER_RMS_THRESHOLD=180
 LOCAL_VAD_SILENCE_MS=700
 ```
+
+## Deploy to Azure Container Apps
+
+The checked-in deployment creates these resources in `swedencentral` by default:
+
+- Azure Container Registry Basic, with admin credentials disabled
+- a user-assigned managed identity with `AcrPull` (no registry password in the app)
+- one Container Apps managed environment
+- one externally accessible Container App with 1 vCPU, 2 GiB RAM, `minReplicas: 1`, and `maxReplicas: 1`
+
+Sign in, then build the Linux AMD64 image in ACR and deploy it:
+
+```powershell
+az login
+Set-ExecutionPolicy -Scope Process Bypass
+.\scripts\deploy_container_app.ps1 `
+  -SubscriptionId "your-subscription-id" `
+  -ResourceGroup "your-resource-group" `
+  -RegistryName "yourgloballyuniqueacrname"
+```
+
+Add `-EnableCompanyRag` when Azure AI Search is configured and the approved index has been populated. The script imports credentials from the ignored `.env`, validates required settings, performs a remote `linux/amd64` build from the multi-stage `Dockerfile`, deploys `infra/container-app.bicep`, and prints the HTTPS application URL. The resource group is created in Sweden Central if it does not already exist.
+
+You can inspect the deployed service without exposing secrets:
+
+```powershell
+az containerapp show `
+  --name voice-reply `
+  --resource-group "your-resource-group" `
+  --query "{url:properties.configuration.ingress.fqdn,cpu:properties.template.containers[0].resources.cpu,memory:properties.template.containers[0].resources.memory,min:properties.template.scale.minReplicas,max:properties.template.scale.maxReplicas}" `
+  --output table
+```
+
+The app exposes `/health/live` for process liveness and `/health/ready` for configuration readiness. Container Apps uses both probes. If the site will be public beyond a controlled demo, put authentication and request-rate controls in front of it before increasing `maxReplicas`.
 
 ## Build and recreate TurnB/ScanB Search
 
@@ -227,7 +269,7 @@ The compact subtitle beneath the state title shows the recognized speech in its 
 - **Searching** — a violet animation appears when current information is being checked.
 - **Speaking** — an amber waveform moves while Azure Speech plays the answer.
 
-Select **End session** to immediately stop listening, cancel any response that is still being generated, stop active speech playback, and clear the temporary memory while leaving the interface open. The next Start begins a completely fresh session. Close the browser tab or window to exit the local application itself. A page refresh reconnects automatically.
+Select **End session** to immediately stop listening, cancel any response that is still being generated, stop active speech playback, and clear the temporary memory while leaving the interface open. The next Start begins a completely fresh session. Closing or refreshing the tab ends that browser session and clears its server-side memory; it does not stop the shared container.
 
 ### Terminal interface
 
@@ -254,25 +296,27 @@ npm run build
 
 - Every non-greeting turn is classified with conversation context. Saudi-related questions use the Saudi path. TurnB, ScanB, “your company,” “your product,” and contextual company-advisory questions use the company path. Mixed questions prefer the company path so company claims remain grounded.
 - Greeting-only utterances such as “hi,” “namaskaram,” “مرحبا,” and “السلام عليكم” use a deterministic local response before routing. This avoids both model calls and starts TTS immediately; greetings followed by a real request still use the normal routed path.
+- Personal introductions are handled as ordinary social conversation: the assistant acknowledges the person and any stated event context instead of offering to rewrite their words unless rewriting was explicitly requested.
+- GPT Live receives `TurnB`, `ScanB`, `MBS`, `Mohammed bin Salman`, and `Vision 2030` as permanent keyword hints with Saudi-domain context. The backend repairs clear phonetic variants directly and uses the surrounding sentence to disambiguate transcripts such as `turn by` or `scan both` before routing and conversation-memory storage; ordinary navigation and document-scanning instructions remain unchanged.
 - TurnB/ScanB retrieval is application-managed agentic retrieval: the planner rewrites contextual questions and decomposes complex advisory questions into a standalone query plus at most four focused subqueries. Each search combines BM25 and a `text-embedding-3-large` vector query (`k=50`), applies Azure semantic ranking, drops candidates below the configurable semantic-score floor, and fetches a 20-candidate fusion pool. Each chunk's strongest semantic relevance remains the primary final-ranking signal, with weighted reciprocal-rank fusion adding a smaller cross-query-support bonus. Exact duplicate removal and section-aware evidence diversity then produce the final top 10 evidence chunks.
 - Simple company questions use one search to limit latency and cost. Questions such as “How can this help our company?” can use multiple parallel searches and may ask one short clarification when the customer’s context is essential.
 - Company generation has no web-search tool. It can use only retrieved, published, customer-facing evidence and user-provided context. If no acceptable evidence is retrieved, a deterministic localized “not enough information” reply bypasses the answer model entirely. If evidence is partial or conflicting, the grounded prompt says so instead of inventing capabilities, prices, customers, ROI, performance, certifications, compatibility, or timelines.
 - The company implementation uses an application-owned planner rather than Azure AI Search's native Knowledge Agent API. This preserves the exact Saudi/company split, explicit top-10 evidence, and current Responses/TTS streaming pipeline while still providing agentic query decomposition.
 - Local speech gating waits for speech, includes short leading audio, and explicitly commits after a natural pause. It reduces unnecessary audio upload and avoids asking the transcription service to identify continuous room silence.
-- GPT Live uses one persistent WebSocket for the voice session, avoiding a new network handshake for every question.
-- If the GPT Live connection or microphone stream fails, the active session switches to Azure Speech STT and continues. Azure TTS is always used in this version.
+- The browser client uses one WebRTC connection for each active session. The terminal client uses one persistent WebSocket and retains its Azure Speech STT fallback.
+- The hosted browser path does not fall back to a server microphone because a container has no access to the user's audio devices. Azure TTS is used by both clients.
 - Language selection is deterministic from the returned script because GPT Live Transcribe does not provide detected-language metadata. For heavily code-switched text, the dominant Arabic, Latin, or Malayalam script selects one voice for the full answer.
-- Web search uses `tool_choice="auto"`. The model searches current or changeable topics such as Saudi news, laws, weather, prices, schedules, and public officials; it skips greetings and ordinary memory-based follow-ups.
+- Web search uses `tool_choice="auto"`. The model searches current or changeable topics such as Saudi news, laws, weather, prices, schedules, and public officials; it skips greetings and ordinary memory-based follow-ups. Extra consulted-source payloads are disabled, and locally collected citation metadata is capped at five sources.
 - Known non-fatal Pydantic serializer warnings caused by newer Azure web-search response objects are suppressed; other Python and SDK warnings remain visible.
-- `search_context_size="low"`, medium reasoning with a 4,800-token ceiling for the nuanced Saudi path, low reasoning with a 1,200-token ceiling for grounded company generation, streaming text, and sentence-by-sentence TTS balance instruction-following quality with perceived latency. The larger Saudi ceiling provides reasoning headroom; spoken replies remain concise.
-- The most recent 20 successful turns are kept only in process memory. Ending the browser session, closing the browser, `Q` in terminal mode, or program exit clears them.
+- `search_context_size="low"`, low reasoning for both response paths, a 4,800-token ceiling for the nuanced Saudi path, a 1,200-token ceiling for grounded company generation, streaming text, and sentence-by-sentence TTS balance instruction-following quality with perceived latency. The larger Saudi ceiling provides reasoning headroom; spoken replies remain concise.
+- The most recent 15 successful turns are kept only in process memory and isolated by browser session ID. Ending or leaving the browser session, `Q` in terminal mode, or process exit clears them.
 - Barge-in is not enabled: microphone capture is paused while the assistant speaks.
 
 ## Troubleshooting
 
 - **GPT Live 401/403:** check `AZURE_TRANSCRIPTION_API_KEY` against the resource named by `AZURE_TRANSCRIPTION_ENDPOINT`; the key for another Azure OpenAI resource will not work.
-- **GPT Live 404:** use the resource-level endpoint from Azure's Keys and Endpoint page and the exact `AZURE_TRANSCRIPTION_DEPLOYMENT` name. The application uses Azure's GA `/openai/v1/realtime?intent=transcription` route.
-- **No microphone input:** allow desktop microphone access in Windows and confirm the intended microphone is the default device.
+- **GPT Live 404:** use the resource-level endpoint from Azure's Keys and Endpoint page and the exact `AZURE_TRANSCRIPTION_DEPLOYMENT` name. The browser uses `/openai/v1/realtime/calls`; the terminal uses `/openai/v1/realtime?intent=transcription`.
+- **No microphone input:** allow microphone access for the HTTPS application origin and select the intended browser input device. For terminal mode, confirm the Windows default microphone.
 - **Too sensitive or not sensitive enough:** increase or decrease `LOCAL_VAD_RMS_THRESHOLD`. Adjust `LOCAL_VAD_SILENCE_MS` if turns commit too quickly or slowly.
 - **Azure OpenAI 401/403:** recheck the Azure endpoint/key and confirm web search is enabled.
 - **Deployment not found:** `AZURE_OPENAI_DEPLOYMENT` must be the deployment name, not only the underlying model name.

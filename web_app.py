@@ -29,6 +29,7 @@ from app import (
     is_passive_acknowledgement,
     response_locale_for_request,
 )
+from latency_metrics import LATENCY_LABELS, LatencyBaseline, elapsed_seconds
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -80,6 +81,7 @@ class BrowserVoiceController:
         self._browser_close_requested_at: float | None = None
         self._last_level_publish = 0.0
         self._subtitle_epoch = 0
+        self._latency_baseline = LatencyBaseline()
         self._snapshot: dict[str, Any] = {
             "revision": 0,
             "state": "idle",
@@ -89,6 +91,7 @@ class BrowserVoiceController:
             "inputLevel": 0.0,
             "sessionActive": False,
             "ready": False,
+            "latency": {},
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -412,6 +415,11 @@ class BrowserVoiceController:
         self.set_state("thinking")
 
         speaking_started = False
+        request_started_at = time.perf_counter()
+        route_decided_at: float | None = None
+        company_search_started_at: float | None = None
+        company_search_completed_at: float | None = None
+        first_model_text_at: float | None = None
 
         def start_spoken_chunk(_chunk: str) -> None:
             nonlocal speaking_started
@@ -444,14 +452,28 @@ class BrowserVoiceController:
             player.submit(chunk)
 
         def observe_stream_event(event_type: str) -> None:
+            nonlocal route_decided_at
+            nonlocal company_search_started_at, company_search_completed_at
+            nonlocal first_model_text_at
             if self._stop_requested.is_set():
                 return
+            now = time.perf_counter()
             if event_type == "company.routing.started":
                 self.set_state("thinking", "Understanding the question")
+            elif event_type.startswith("company.routing.completed."):
+                route_decided_at = now
             elif event_type == "company.search.started":
+                company_search_started_at = now
                 self.set_state("searching", "Searching TurnB and ScanB knowledge")
-            elif event_type == "company.search.completed" and not speaking_started:
-                self.set_state("thinking", "Knowledge found. Preparing the response")
+            elif event_type == "company.search.completed":
+                company_search_completed_at = now
+                if not speaking_started:
+                    self.set_state("thinking", "Knowledge found. Preparing the response")
+            elif (
+                event_type == "response.output_text.delta"
+                and first_model_text_at is None
+            ):
+                first_model_text_at = now
             elif event_type in {
                 "response.web_search_call.in_progress",
                 "response.web_search_call.searching",
@@ -489,6 +511,58 @@ class BrowserVoiceController:
                 player.close()
             player.wait()
             if not self._stop_requested.is_set():
+                timing = getattr(utterance, "timing", None)
+                transcript_received_at = getattr(
+                    timing,
+                    "transcript_received_at",
+                    None,
+                )
+                speech_ended_at = getattr(timing, "speech_ended_at", None)
+                measurements = {
+                    "speech_end_to_transcript": elapsed_seconds(
+                        speech_ended_at,
+                        transcript_received_at,
+                    ),
+                    "transcript_to_route": elapsed_seconds(
+                        transcript_received_at,
+                        route_decided_at,
+                    ),
+                    "company_embedding_search": elapsed_seconds(
+                        company_search_started_at,
+                        company_search_completed_at,
+                    ),
+                    "request_to_first_model_text": elapsed_seconds(
+                        request_started_at,
+                        first_model_text_at,
+                    ),
+                    "first_model_text_to_tts_audio": elapsed_seconds(
+                        first_model_text_at,
+                        player.first_audio_at,
+                    ),
+                    "speech_end_to_first_audio": elapsed_seconds(
+                        speech_ended_at,
+                        player.first_audio_at,
+                    ),
+                }
+                self._latency_baseline.record(measurements)
+                summary = self._latency_baseline.summary()
+                self._publish(
+                    latency={
+                        name: {
+                            "label": LATENCY_LABELS[name],
+                            "last": measurements.get(name),
+                            **aggregate,
+                        }
+                        for name, aggregate in summary.items()
+                    }
+                )
+                print(
+                    self._latency_baseline.format_report(
+                        measurements,
+                        source="browser",
+                    ),
+                    flush=True,
+                )
                 memory.add(
                     transcript,
                     reply.spoken_text,

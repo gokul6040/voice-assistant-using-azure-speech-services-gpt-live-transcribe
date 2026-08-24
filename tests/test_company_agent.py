@@ -448,6 +448,8 @@ class CompanyAgentTests(unittest.TestCase):
         call = client.responses.calls[0]
         self.assertNotIn("tools", call)
         self.assertNotIn("tool_choice", call)
+        self.assertEqual(call["reasoning"], {"effort": "low"})
+        self.assertEqual(call["max_output_tokens"], 1200)
         self.assertIn("Never invent or estimate numbers", call["instructions"])
         self.assertIn("do not have enough information", call["instructions"])
         self.assertIn("ScanB has one approved capability", call["instructions"])

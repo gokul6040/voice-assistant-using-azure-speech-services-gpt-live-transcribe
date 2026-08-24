@@ -264,7 +264,7 @@ npm run build
 - Language selection is deterministic from the returned script because GPT Live Transcribe does not provide detected-language metadata. For heavily code-switched text, the dominant Arabic, Latin, or Malayalam script selects one voice for the full answer.
 - Web search uses `tool_choice="auto"`. The model searches current or changeable topics such as Saudi news, laws, weather, prices, schedules, and public officials; it skips greetings and ordinary memory-based follow-ups.
 - Known non-fatal Pydantic serializer warnings caused by newer Azure web-search response objects are suppressed; other Python and SDK warnings remain visible.
-- `search_context_size="low"`, low reasoning effort, streaming text, and sentence-by-sentence TTS remain enabled to reduce perceived latency.
+- `search_context_size="low"`, medium reasoning with a 4,800-token ceiling for the nuanced Saudi path, low reasoning with a 1,200-token ceiling for grounded company generation, streaming text, and sentence-by-sentence TTS balance instruction-following quality with perceived latency. The larger Saudi ceiling provides reasoning headroom; spoken replies remain concise.
 - The most recent 20 successful turns are kept only in process memory. Ending the browser session, closing the browser, `Q` in terminal mode, or program exit clears them.
 - Barge-in is not enabled: microphone capture is paused while the assistant speaks.
 

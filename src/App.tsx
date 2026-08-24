@@ -20,6 +20,15 @@ interface VoiceSnapshot {
   inputLevel: number
   sessionActive: boolean
   ready: boolean
+  latency: Record<string, LatencyMetric>
+}
+
+interface LatencyMetric {
+  label: string
+  last: number | null
+  count: number
+  p50: number
+  p95: number
 }
 
 interface StateConfig {
@@ -37,6 +46,7 @@ const INITIAL_SNAPSHOT: VoiceSnapshot = {
   inputLevel: 0,
   sessionActive: false,
   ready: false,
+  latency: {},
 }
 
 const STATE_CONFIG: Record<VoiceState, StateConfig> = {
@@ -432,6 +442,7 @@ function App() {
           </button>
         </div>
       </section>
+
     </main>
   )
 }

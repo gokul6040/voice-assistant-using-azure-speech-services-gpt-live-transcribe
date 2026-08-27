@@ -2,6 +2,7 @@ import unittest
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app import (
     ContinuousRecognitionSession,
@@ -742,6 +743,25 @@ class AppTests(unittest.TestCase):
         self.assertIn("MBS means Mohammed bin Salman", transcription["prompt"])
         self.assertNotIn("direct-openai-secret", repr(event))
 
+    def test_settings_loads_dedicated_router_deployment(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "AZURE_OPENAI_ROUTER_API_KEY": "",
+                "AZURE_OPENAI_ROUTER_ENDPOINT": "https://router.example.test",
+                "AZURE_OPENAI_ROUTER_DEPLOYMENT": "gpt-5.6-luna",
+            },
+            clear=True,
+        ):
+            settings = Settings.from_environment()
+
+        self.assertEqual(settings.azure_openai_router_deployment, "gpt-5.6-luna")
+        self.assertEqual(
+            settings.azure_openai_router_endpoint,
+            "https://router.example.test",
+        )
+        self.assertEqual(settings.azure_openai_router_api_key, "")
+
     def test_azure_gpt_live_transcription_configuration(self):
         settings = Settings(
             speech_key="speech-key",
@@ -1110,7 +1130,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(sources[1].title, "second.example")
         self.assertTrue(response_used_web_search(response))
 
-    def test_extract_sources_defaults_to_five(self):
+    def test_extract_sources_defaults_to_four(self):
         annotations = [
             ns(
                 type="url_citation",
@@ -1125,7 +1145,7 @@ class AppTests(unittest.TestCase):
             output=[ns(type="message", content=[ns(annotations=annotations)])]
         )
 
-        self.assertEqual(len(extract_sources(response)), 5)
+        self.assertEqual(len(extract_sources(response)), 4)
 
     def test_answer_allows_intelligent_search_routing(self):
         response = ns(
@@ -1145,12 +1165,18 @@ class AppTests(unittest.TestCase):
         self.assertEqual(client.responses.calls[0]["tool_choice"], "auto")
         self.assertNotIn("include", client.responses.calls[0])
         self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "low"})
-        self.assertEqual(client.responses.calls[0]["max_output_tokens"], 4800)
+        self.assertEqual(client.responses.calls[0]["service_tier"], "priority")
+        self.assertEqual(client.responses.calls[0]["max_output_tokens"], 1600)
+        self.assertEqual(client.responses.calls[0]["max_tool_calls"], 1)
         self.assertEqual(
             client.responses.calls[0]["tools"][0]["search_context_size"], "low"
         )
         self.assertIn(
             "do not search automatically for every turn",
+            client.responses.calls[0]["instructions"],
+        )
+        self.assertIn(
+            "no more than four distinct websites",
             client.responses.calls[0]["instructions"],
         )
         self.assertIn(
@@ -1463,6 +1489,8 @@ class AppTests(unittest.TestCase):
         )
         self.assertTrue(reply.web_search_used)
         self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "low"})
+        self.assertEqual(client.responses.calls[0]["service_tier"], "priority")
+        self.assertEqual(client.responses.calls[0]["max_tool_calls"], 1)
 
     def test_streaming_speech_player_preserves_chunk_order(self):
         speech = FakeSpeechService()

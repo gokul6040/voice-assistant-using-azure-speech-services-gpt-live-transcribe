@@ -89,6 +89,10 @@ def realtime_session_configuration(settings: Settings) -> dict[str, Any]:
         "audio": {
             "input": {
                 "transcription": transcription,
+                # The browser owns end-of-turn detection and sends explicit
+                # input_audio_buffer.commit events after its silence timeout.
+                # Disable server VAD so both sides cannot commit the same turn.
+                "turn_detection": None,
             }
         },
     }

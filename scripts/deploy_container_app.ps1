@@ -68,6 +68,18 @@ $transcriptionDeployment = Require-Setting "AZURE_TRANSCRIPTION_DEPLOYMENT"
 $openAiKey = Require-Setting "AZURE_OPENAI_API_KEY"
 $openAiEndpoint = Require-Setting "AZURE_OPENAI_ENDPOINT"
 $openAiDeployment = Require-Setting "AZURE_OPENAI_DEPLOYMENT"
+$openAiRouterKey = [Environment]::GetEnvironmentVariable(
+    "AZURE_OPENAI_ROUTER_API_KEY", "Process"
+)
+$openAiRouterEndpoint = [Environment]::GetEnvironmentVariable(
+    "AZURE_OPENAI_ROUTER_ENDPOINT", "Process"
+)
+$openAiRouterDeployment = [Environment]::GetEnvironmentVariable(
+    "AZURE_OPENAI_ROUTER_DEPLOYMENT", "Process"
+)
+if (-not $openAiRouterKey) { $openAiRouterKey = $openAiKey }
+if (-not $openAiRouterEndpoint) { $openAiRouterEndpoint = $openAiEndpoint }
+if (-not $openAiRouterDeployment) { $openAiRouterDeployment = $openAiDeployment }
 
 $searchEndpoint = [Environment]::GetEnvironmentVariable("AZURE_SEARCH_ENDPOINT", "Process")
 $searchIndex = [Environment]::GetEnvironmentVariable("AZURE_SEARCH_INDEX", "Process")
@@ -113,13 +125,32 @@ if ($SkipBuild) {
     }
 }
 else {
-    az acr build `
+    $buildRunId = az acr build `
         --registry $RegistryName `
         --image "${AppName}:$ImageTag" `
         --platform linux/amd64 `
         --no-logs `
+        --query runId `
+        --output tsv `
         $ProjectRoot
-    Assert-AzSucceeded "building the Linux AMD64 image"
+    Assert-AzSucceeded "queuing the Linux AMD64 image build"
+    if (-not $buildRunId) {
+        throw "Azure Container Registry did not return a build run ID."
+    }
+
+    do {
+        Start-Sleep -Seconds 5
+        $buildStatus = az acr task show-run `
+            --registry $RegistryName `
+            --run-id $buildRunId `
+            --query status `
+            --output tsv
+        Assert-AzSucceeded "checking image build $buildRunId"
+    } while ($buildStatus -in @("Queued", "Started", "Running"))
+
+    if ($buildStatus -ne "Succeeded") {
+        throw "Azure Container Registry build $buildRunId ended with status $buildStatus."
+    }
 }
 
 $loginServer = az acr show --name $RegistryName --resource-group $ResourceGroup --query loginServer --output tsv
@@ -144,6 +175,9 @@ $applicationUrl = az deployment group create `
         openAiKey=$openAiKey `
         openAiEndpoint=$openAiEndpoint `
         openAiDeployment=$openAiDeployment `
+        openAiRouterKey=$openAiRouterKey `
+        openAiRouterEndpoint=$openAiRouterEndpoint `
+        openAiRouterDeployment=$openAiRouterDeployment `
         companyRagEnabled=$companyRag `
         searchEndpoint=$searchEndpoint `
         searchIndex=$searchIndex `

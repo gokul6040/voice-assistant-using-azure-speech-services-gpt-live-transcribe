@@ -22,7 +22,11 @@ param transcriptionDeployment string = 'gpt-live-transcribe'
 @secure()
 param openAiKey string
 param openAiEndpoint string
-param openAiDeployment string = 'gpt-5.4-mini'
+param openAiDeployment string = 'gpt-5.6-sol'
+@secure()
+param openAiRouterKey string = ''
+param openAiRouterEndpoint string = ''
+param openAiRouterDeployment string = 'gpt-5.6-luna'
 
 param companyRagEnabled bool = false
 param searchEndpoint string = ''
@@ -88,7 +92,9 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
         { name: 'speech-key', value: speechKey }
         { name: 'transcription-key', value: transcriptionKey }
         { name: 'openai-key', value: openAiKey }
-      ], companyRagEnabled ? [
+      ], !empty(openAiRouterKey) ? [
+        { name: 'openai-router-key', value: openAiRouterKey }
+      ] : [], companyRagEnabled ? [
         { name: 'search-key', value: searchKey }
       ] : [])
     }
@@ -115,12 +121,16 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'AZURE_OPENAI_API_KEY', secretRef: 'openai-key' }
             { name: 'AZURE_OPENAI_ENDPOINT', value: openAiEndpoint }
             { name: 'AZURE_OPENAI_DEPLOYMENT', value: openAiDeployment }
+            { name: 'AZURE_OPENAI_ROUTER_ENDPOINT', value: empty(openAiRouterEndpoint) ? openAiEndpoint : openAiRouterEndpoint }
+            { name: 'AZURE_OPENAI_ROUTER_DEPLOYMENT', value: openAiRouterDeployment }
             { name: 'COMPANY_RAG_ENABLED', value: companyRagEnabled ? '1' : '0' }
             { name: 'WEB_SEARCH_COUNTRY', value: 'SA' }
             { name: 'WEB_SEARCH_CITY', value: 'Riyadh' }
             { name: 'WEB_SEARCH_REGION', value: 'Riyadh' }
             { name: 'WEB_SEARCH_TIMEZONE', value: 'Asia/Riyadh' }
-          ], companyRagEnabled ? [
+          ], !empty(openAiRouterKey) ? [
+            { name: 'AZURE_OPENAI_ROUTER_API_KEY', secretRef: 'openai-router-key' }
+          ] : [], companyRagEnabled ? [
             { name: 'AZURE_SEARCH_ENDPOINT', value: searchEndpoint }
             { name: 'AZURE_SEARCH_INDEX', value: searchIndex }
             { name: 'AZURE_SEARCH_API_KEY', secretRef: 'search-key' }

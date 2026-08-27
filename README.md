@@ -96,7 +96,10 @@ SPEECH_ENDPOINT=https://your-speech-resource.cognitiveservices.azure.com
 # Azure-hosted LLM and intelligent web search
 AZURE_OPENAI_API_KEY=...
 AZURE_OPENAI_ENDPOINT=https://your-openai-resource.openai.azure.com
-AZURE_OPENAI_DEPLOYMENT=gpt-5.4-mini
+AZURE_OPENAI_DEPLOYMENT=gpt-5.6-sol
+AZURE_OPENAI_ROUTER_API_KEY= # optional; blank reuses the main resource key
+AZURE_OPENAI_ROUTER_ENDPOINT=https://your-openai-resource.openai.azure.com
+AZURE_OPENAI_ROUTER_DEPLOYMENT=gpt-5.6-luna
 
 # TurnB / ScanB RAG
 COMPANY_RAG_ENABLED=1
@@ -306,9 +309,10 @@ npm run build
 - The browser client uses one WebRTC connection for each active session. The terminal client uses one persistent WebSocket and retains its Azure Speech STT fallback.
 - The hosted browser path does not fall back to a server microphone because a container has no access to the user's audio devices. Azure TTS is used by both clients.
 - Language selection is deterministic from the returned script because GPT Live Transcribe does not provide detected-language metadata. For heavily code-switched text, the dominant Arabic, Latin, or Malayalam script selects one voice for the full answer.
-- Web search uses `tool_choice="auto"`. The model searches current or changeable topics such as Saudi news, laws, weather, prices, schedules, and public officials; it skips greetings and ordinary memory-based follow-ups. Extra consulted-source payloads are disabled, and locally collected citation metadata is capped at five sources.
+- Web search uses `tool_choice="auto"` with one tool call per response. The model searches current or changeable topics such as Saudi news, laws, weather, prices, schedules, and public officials; it skips greetings and ordinary memory-based follow-ups. Research is instructed to use no more than four distinct websites, and locally collected source metadata is capped at four sources.
 - Known non-fatal Pydantic serializer warnings caused by newer Azure web-search response objects are suppressed; other Python and SDK warnings remain visible.
-- `search_context_size="low"`, low reasoning for both response paths, a 4,800-token ceiling for the nuanced Saudi path, a 1,200-token ceiling for grounded company generation, streaming text, and sentence-by-sentence TTS balance instruction-following quality with perceived latency. The larger Saudi ceiling provides reasoning headroom; spoken replies remain concise.
+- The company/Saudi router uses `AZURE_OPENAI_ROUTER_DEPLOYMENT` (`gpt-5.6-luna`) with reasoning disabled. Its endpoint and optional dedicated key come from `AZURE_OPENAI_ROUTER_ENDPOINT` and `AZURE_OPENAI_ROUTER_API_KEY`; a blank router key reuses the main Azure OpenAI client. Both response paths use `AZURE_OPENAI_DEPLOYMENT` (`gpt-5.6-sol`) with low reasoning and Azure priority processing.
+- `search_context_size="low"`, a 1,600-token response ceiling, streaming text, and sentence-by-sentence TTS balance answer quality with perceived latency.
 - The most recent 15 successful turns are kept only in process memory and isolated by browser session ID. Ending or leaving the browser session, `Q` in terminal mode, or process exit clears them.
 - Barge-in is not enabled: microphone capture is paused while the assistant speaks.
 
@@ -319,7 +323,7 @@ npm run build
 - **No microphone input:** allow microphone access for the HTTPS application origin and select the intended browser input device. For terminal mode, confirm the Windows default microphone.
 - **Too sensitive or not sensitive enough:** increase or decrease `LOCAL_VAD_RMS_THRESHOLD`. Adjust `LOCAL_VAD_SILENCE_MS` if turns commit too quickly or slowly.
 - **Azure OpenAI 401/403:** recheck the Azure endpoint/key and confirm web search is enabled.
-- **Deployment not found:** `AZURE_OPENAI_DEPLOYMENT` must be the deployment name, not only the underlying model name.
+- **Deployment not found:** `AZURE_OPENAI_DEPLOYMENT` and `AZURE_OPENAI_ROUTER_DEPLOYMENT` must be Azure deployment names, not only underlying model names.
 - **Detailed errors:** set `VOICE_DEMO_DEBUG=1`, rerun, and inspect the traceback without sharing credentials.
 
 ## References

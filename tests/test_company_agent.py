@@ -2,6 +2,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app import Settings, WebGroundedAssistant, company_language_instruction
 from company_agent import (
@@ -103,7 +104,7 @@ class CompanyAgentTests(unittest.TestCase):
                 }"""
             ]
         )
-        router = QuestionRouter(client, "gpt-5.4-mini")
+        router = QuestionRouter(client, "gpt-5.6-luna")
 
         decision = router.route("Tell me about your company")
 
@@ -116,8 +117,72 @@ class CompanyAgentTests(unittest.TestCase):
             client.responses.calls[0]["instructions"],
         )
         route_format = client.responses.calls[0]["text"]["format"]
+        self.assertEqual(client.responses.calls[0]["model"], "gpt-5.6-luna")
+        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "none"})
         self.assertEqual(route_format["type"], "json_schema")
         self.assertTrue(route_format["strict"])
+
+    def test_assistant_uses_dedicated_router_deployment(self):
+        settings = Settings(
+            speech_key="speech-key",
+            speech_endpoint="https://speech.example.test",
+            speech_region="",
+            azure_openai_api_key="openai-key",
+            azure_openai_endpoint="https://example.openai.azure.com",
+            azure_openai_deployment="gpt-5.4-mini",
+            azure_openai_router_deployment="gpt-5.6-luna",
+            company_rag_enabled=True,
+            azure_search_endpoint="https://search.example.test",
+            azure_search_api_key="search-key",
+        )
+
+        answer_client = FakeClient([])
+        router_client = FakeClient([])
+        assistant = WebGroundedAssistant(
+            settings,
+            answer_client,
+            router_client=router_client,
+        )
+
+        self.assertEqual(assistant.company_preparer.router.model, "gpt-5.6-luna")
+        self.assertIs(assistant.company_preparer.router.client, router_client)
+        self.assertIs(assistant.client, answer_client)
+        self.assertEqual(settings.azure_openai_deployment, "gpt-5.4-mini")
+
+    def test_assistant_builds_router_client_when_dedicated_key_is_added(self):
+        settings = Settings(
+            speech_key="speech-key",
+            speech_endpoint="https://speech.example.test",
+            speech_region="",
+            azure_openai_api_key="answer-key",
+            azure_openai_endpoint="https://answer.openai.azure.com",
+            azure_openai_deployment="gpt-5.4-mini",
+            azure_openai_router_api_key="router-key",
+            azure_openai_router_endpoint="https://router.cognitiveservices.azure.com",
+            azure_openai_router_deployment="gpt-5.6-luna",
+            company_rag_enabled=True,
+            azure_search_endpoint="https://search.example.test",
+            azure_search_api_key="search-key",
+        )
+        answer_client = FakeClient([])
+        router_client = FakeClient([])
+
+        with patch(
+            "openai.OpenAI",
+            side_effect=[answer_client, router_client],
+        ) as client_factory:
+            assistant = WebGroundedAssistant(settings)
+
+        self.assertIs(assistant.client, answer_client)
+        self.assertIs(assistant.company_preparer.router.client, router_client)
+        self.assertEqual(client_factory.call_count, 2)
+        self.assertEqual(
+            client_factory.call_args_list[1].kwargs,
+            {
+                "api_key": "router-key",
+                "base_url": "https://router.cognitiveservices.azure.com/openai/v1/",
+            },
+        )
 
     def test_router_treats_unnamed_case_study_request_as_a_company_question(self):
         # Regression: "Do you have a case study about reducing margin erosion for a
@@ -152,6 +217,10 @@ class CompanyAgentTests(unittest.TestCase):
         )
         self.assertIn("case study", instructions)
         self.assertIn("margin erosion", instructions)
+        self.assertIn("Data to Drive, AI to Scale, AI to Consult", instructions)
+        self.assertIn("Phrase historical-evidence queries as \"TurnB case study\"", instructions)
+        self.assertIn("one short subquery per problem", instructions)
+        self.assertIn("ScanB impact plus supporting retail examples", instructions)
         self.assertIn(question, client.responses.calls[0]["input"])
 
     def test_router_uses_multi_query_for_advisory_company_question(self):
@@ -205,6 +274,33 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertFalse(decision.needs_clarification)
         self.assertEqual(decision.subqueries, ())
 
+    def test_router_truncates_an_overlong_subject_without_rejecting_the_route(self):
+        subject = "Saudi Vision 2030 fiscal and economic transformation " * 3
+        client = FakeClient(
+            [
+                "{"
+                '"route":"saudi",'
+                f'"subject":"{subject}",'
+                '"standalone_query":"Vision 2030 economic transformation",'
+                '"retrieval_mode":"single",'
+                '"needs_clarification":false,'
+                '"clarification_question":"",'
+                '"subqueries":[]'
+                "}"
+            ]
+        )
+        router = QuestionRouter(client, "gpt-5.6-luna")
+
+        decision = router.route("How could Vision 2030 reshape the economy?")
+
+        self.assertEqual(decision.route, ROUTE_SAUDI)
+        self.assertEqual(decision.subject, subject.strip()[:100].rstrip())
+        self.assertEqual(len(client.responses.calls), 1)
+        self.assertIn(
+            "subject to a concise noun phrase of at most 100 characters",
+            client.responses.calls[0]["instructions"],
+        )
+
     def test_semantic_hybrid_retrieval_uses_large_embedding_k50_and_fetch20(self):
         results = {
             "ScanB airport capabilities": [
@@ -257,6 +353,7 @@ class CompanyAgentTests(unittest.TestCase):
             call["filter"],
             "status eq 'published' and audience eq 'customer-facing'",
         )
+        self.assertEqual(call["vector_filter_mode"], "preFilter")
         vector = call["vector_queries"][0]
         self.assertEqual(vector.k_nearest_neighbors, 50)
         self.assertEqual(vector.fields, "content_vector")
@@ -449,9 +546,13 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertNotIn("tools", call)
         self.assertNotIn("tool_choice", call)
         self.assertEqual(call["reasoning"], {"effort": "low"})
-        self.assertEqual(call["max_output_tokens"], 1200)
+        self.assertEqual(call["service_tier"], "priority")
+        self.assertEqual(call["max_output_tokens"], 1600)
         self.assertIn("Never invent or estimate numbers", call["instructions"])
-        self.assertIn("do not have enough information", call["instructions"])
+        self.assertIn("Please speak with our sales team", call["instructions"])
+        self.assertIn("do not have enough verified information", call["instructions"])
+        self.assertIn("Never exceed 100 words", call["instructions"])
+        self.assertIn("words for a simple", call["instructions"])
         self.assertIn("ScanB has one approved capability", call["instructions"])
         self.assertEqual(reply.route, ROUTE_COMPANY)
         self.assertTrue(reply.company_rag_used)
@@ -511,7 +612,8 @@ class CompanyAgentTests(unittest.TestCase):
         instruction = company_language_instruction("en-US", prepared)
 
         self.assertIn("No relevant approved TurnB evidence", instruction)
-        self.assertIn("do not have enough information", instruction)
+        self.assertIn("do not have enough verified information", instruction)
+        self.assertIn("Please speak with our sales team", instruction)
         self.assertIn("Do not fill the gap", instruction)
 
     def test_no_company_evidence_returns_deterministic_reply_without_answer_model(self):

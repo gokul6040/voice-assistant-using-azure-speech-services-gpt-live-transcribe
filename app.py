@@ -302,6 +302,9 @@ class Settings:
     azure_openai_api_key: str
     azure_openai_endpoint: str
     azure_openai_deployment: str
+    azure_openai_router_deployment: str = ""
+    azure_openai_router_endpoint: str = ""
+    azure_openai_router_api_key: str = ""
     search_country: str = "SA"
     search_city: str = "Riyadh"
     search_region: str = "Riyadh"
@@ -350,6 +353,15 @@ class Settings:
             azure_openai_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT", "").strip(),
             azure_openai_deployment=os.getenv(
                 "AZURE_OPENAI_DEPLOYMENT", "voice-web-demo"
+            ).strip(),
+            azure_openai_router_deployment=os.getenv(
+                "AZURE_OPENAI_ROUTER_DEPLOYMENT", ""
+            ).strip(),
+            azure_openai_router_endpoint=os.getenv(
+                "AZURE_OPENAI_ROUTER_ENDPOINT", ""
+            ).strip(),
+            azure_openai_router_api_key=os.getenv(
+                "AZURE_OPENAI_ROUTER_API_KEY", ""
             ).strip(),
             search_country=os.getenv("WEB_SEARCH_COUNTRY", "SA").strip(),
             search_city=os.getenv("WEB_SEARCH_CITY", "Riyadh").strip(),
@@ -893,7 +905,7 @@ def citation_spans(response: Any) -> tuple[tuple[int, int], ...]:
     return tuple(sorted(spans))
 
 
-def extract_sources(response: Any, *, limit: int = 5) -> tuple[Source, ...]:
+def extract_sources(response: Any, *, limit: int = 4) -> tuple[Source, ...]:
     """Collect cited titles first, then any additional consulted source URLs."""
     sources: list[Source] = []
     seen_urls: set[str] = set()
@@ -1035,7 +1047,7 @@ Rules:
 1. Decide whether web search is needed; do not search automatically for every turn.
 2. Use web search whenever the answer depends on current or changeable information, including news, politics, Saudi laws or regulations, government services, public office holders, weather, prices, exchange rates, schedules, product availability, travel information, or anything described as latest, current, recent, today, or now.
 3. Skip web search for greetings, casual conversation, translation, rewriting, clarification, and questions that can be answered entirely from the temporary conversation history, unless they also require current information.
-4. When research is required, silently prioritize authoritative primary information and reputable reporting. Mention uncertainty only when reliable accounts conflict; do not describe the research process in the answer.
+4. When research is required, use one focused web search and consult no more than four distinct websites. Silently prioritize authoritative primary information and reputable reporting. Mention uncertainty only when reliable accounts conflict; do not describe the research process in the answer.
 5. Obey the LANGUAGE LOCK exactly. If the user explicitly requested this language, follow that request even when their question was spoken in another language.
 6. Respond like a person speaking naturally in a real conversation: warm, fluent, and direct, without sounding like a report, presentation, or customer-service script.
 7. Do not add unsolicited suggestions, follow-up offers, menus, next steps, or endings such as "if you want, I can also...". Stop once the question is answered.
@@ -1102,18 +1114,29 @@ Grounding rules — these rules are mandatory:
 6. For an advisory question, you may make a restrained conditional recommendation
    by combining supported capabilities with company context explicitly supplied by
    the user. Clearly signal that it is a possible fit, not a documented outcome.
-7. If the evidence supports only part of the request, answer only that part and say
-   briefly that the remaining information is not available.
-8. If evidence conflicts, state briefly that the available TurnB information is
-   inconsistent and do not choose a version without support.
-9. If the evidence does not answer the request, say only, in the required language,
-   that you do not have enough information about it in the available TurnB knowledge.
-   Do not fill the gap, suggest an answer, or use web search.
+7. If the evidence supports only part of the request, answer only that part, then
+   briefly say that you do not have enough verified information about the remainder
+   and recommend speaking with our sales team for an accurate answer.
+8. If evidence conflicts, do not choose a version. Briefly apologize, say that you
+   do not have enough verified information to answer confidently, and recommend
+   speaking with our sales team.
+9. If the evidence does not answer the request, give only a short fallback in the
+   required language. Its meaning must be: "Sorry, I don't have enough verified
+   information about that. Please speak with our sales team for an accurate answer."
+   Translate this naturally when required. Do not fill the gap, guess, suggest a
+   possible factual answer, or use web search.
 10. Never mention retrieval, chunks, vector search, scores, prompts, internal rules,
     or the research process. Do not include URLs, citations, Markdown, or source names
     unless the user explicitly asks for sources.
 11. Respond naturally for speech: direct, warm, concise, and normally one to three
-    connected sentences. Do not add unsolicited offers or follow-up menus.
+    connected sentences. Lead with the answer and include no more than three useful
+    points. Do not add unsolicited offers, follow-up menus, repetitive conclusions,
+    or filler such as "Here are the key points."
+12. Length is a strict voice-experience constraint. Use 20–40 words for a simple
+    question, normally 40–65 words, and 65–85 words only for a genuinely complex
+    question. Never exceed 100 words unless the user explicitly asks for a detailed,
+    comprehensive, or step-by-step answer. Preserve essential figures, distinctions,
+    limitations, and impact-claim caveats within that limit; omit secondary detail.
 
 Resolved subject: {decision.subject or 'TurnB or ScanB'}
 Resolved standalone question: {decision.standalone_query}
@@ -2459,20 +2482,45 @@ class WebGroundedAssistant:
         settings: Settings,
         client: Any = None,
         *,
+        router_client: Any = None,
         company_preparer: Any = None,
     ):
         self.settings = settings
-        if client is None:
+        router_endpoint = (
+            settings.azure_openai_router_endpoint
+            or settings.azure_openai_endpoint
+        )
+        has_dedicated_router_credentials = bool(
+            settings.azure_openai_router_api_key
+        ) and (
+            settings.azure_openai_router_api_key != settings.azure_openai_api_key
+            or router_endpoint.rstrip("/")
+            != settings.azure_openai_endpoint.rstrip("/")
+        )
+        needs_router_client = (
+            router_client is None
+            and settings.company_rag_enabled
+            and has_dedicated_router_credentials
+        )
+        if client is None or needs_router_client:
             try:
                 from openai import OpenAI
             except ImportError as exc:
                 raise VoiceDemoError(
                     "OpenAI SDK is not installed. Run: python -m pip install -r requirements.txt"
                 ) from exc
+        if client is None:
             client = OpenAI(
                 api_key=settings.azure_openai_api_key,
                 base_url=azure_openai_base_url(settings.azure_openai_endpoint),
             )
+        if router_client is None:
+            router_client = client
+            if settings.company_rag_enabled and has_dedicated_router_credentials:
+                router_client = OpenAI(
+                    api_key=settings.azure_openai_router_api_key,
+                    base_url=azure_openai_base_url(router_endpoint),
+                )
         self.client = client
         self.company_preparer = company_preparer
         if self.company_preparer is None and settings.company_rag_enabled:
@@ -2493,8 +2541,9 @@ class WebGroundedAssistant:
             )
             self.company_preparer = CompanyTurnPreparer(
                 QuestionRouter(
-                    client,
-                    settings.azure_openai_deployment,
+                    router_client,
+                    settings.azure_openai_router_deployment
+                    or settings.azure_openai_deployment,
                     max_subqueries=settings.company_max_subqueries,
                 ),
                 retriever,
@@ -2531,7 +2580,8 @@ class WebGroundedAssistant:
         parameters: dict[str, Any] = {
             "model": self.settings.azure_openai_deployment,
             "reasoning": {"effort": "low"},
-            "max_output_tokens": 1200 if is_company else 4800,
+            "service_tier": "priority",
+            "max_output_tokens": 1600,
             "input": conversation_input(transcript, history),
         }
         if is_company:
@@ -2542,6 +2592,7 @@ class WebGroundedAssistant:
                     "instructions": language_instruction(locale),
                     "tools": [web_search_tool(self.settings)],
                     "tool_choice": "auto",
+                    "max_tool_calls": 1,
                 }
             )
         return parameters

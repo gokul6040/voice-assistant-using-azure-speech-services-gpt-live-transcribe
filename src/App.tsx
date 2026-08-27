@@ -79,7 +79,7 @@ const PARTICLES = [
 ] as const
 
 const BROWSER_VAD_RMS_THRESHOLD = 0.015
-const BROWSER_VAD_SILENCE_MS = 700
+const BROWSER_VAD_SILENCE_MS = 950
 
 function useVoiceBridge() {
   const [snapshot, setSnapshot] = useState<VoiceSnapshot>(INITIAL_SNAPSHOT)
@@ -90,8 +90,8 @@ function useVoiceBridge() {
   const mediaRef = useRef<MediaStream | null>(null)
   const dataChannelRef = useRef<RTCDataChannel | null>(null)
   const responseAbortRef = useRef<AbortController | null>(null)
-  const activeAudioRef = useRef<HTMLAudioElement | null>(null)
-  const analyserContextRef = useRef<AudioContext | null>(null)
+  const audioContextRef = useRef<AudioContext | null>(null)
+  const activeSourceRef = useRef<AudioBufferSourceNode | null>(null)
   const analyserFrameRef = useRef(0)
   const processingRef = useRef(false)
   const activeRef = useRef(false)
@@ -122,41 +122,65 @@ function useVoiceBridge() {
     })
   }, [])
 
+  // iOS Safari only unlocks audio output inside a user gesture, so the context is
+  // created and resumed on the Start tap and then reused for every spoken chunk.
+  const ensureAudioContext = useCallback(() => {
+    if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
+      const Ctor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      audioContextRef.current = new Ctor()
+    }
+    const context = audioContextRef.current
+    if (context.state === 'suspended') void context.resume()
+    const session = (navigator as unknown as { audioSession?: { type: string } }).audioSession
+    // Keep playback on the loudspeaker instead of the iOS earpiece receiver.
+    if (session) session.type = 'play-and-record'
+    return context
+  }, [])
+
   const playAudio = useCallback(
-    (encodedAudio: string, mimeType: string, subtitle: string) =>
+    (encodedAudio: string, _mimeType: string, subtitle: string) =>
       new Promise<void>((resolve, reject) => {
         if (!activeRef.current) {
           resolve()
           return
         }
+        const context = audioContextRef.current
+        if (!context || context.state === 'closed') {
+          reject(new Error('The audio output was not started'))
+          return
+        }
         const binary = atob(encodedAudio)
         const bytes = new Uint8Array(binary.length)
         for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
-        const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }))
-        const audio = new Audio(url)
-        activeAudioRef.current = audio
         updateSnapshot({
           state: 'speaking',
           detail: 'Playing the response',
           subtitle,
           inputLevel: 0,
         })
-        const finish = () => {
-          URL.revokeObjectURL(url)
-          if (activeAudioRef.current === audio) activeAudioRef.current = null
-          resolve()
-        }
-        audio.onended = finish
-        audio.onerror = () => {
-          URL.revokeObjectURL(url)
-          if (activeAudioRef.current === audio) activeAudioRef.current = null
-          reject(new Error('The synthesized audio could not be played'))
-        }
-        void audio.play().catch(() => {
-          URL.revokeObjectURL(url)
-          if (activeAudioRef.current === audio) activeAudioRef.current = null
-          reject(new Error('The browser blocked synthesized audio playback'))
-        })
+        void context.resume().catch(() => undefined)
+        // Callback form: the oldest WebKit builds never shipped the promise form.
+        context.decodeAudioData(
+          bytes.buffer,
+          (buffer) => {
+            if (!activeRef.current) {
+              resolve()
+              return
+            }
+            const source = context.createBufferSource()
+            source.buffer = buffer
+            source.connect(context.destination)
+            source.onended = () => {
+              if (activeSourceRef.current === source) activeSourceRef.current = null
+              resolve()
+            }
+            activeSourceRef.current = source
+            source.start()
+          },
+          () => reject(new Error('The synthesized audio could not be decoded')),
+        )
       }),
     [updateSnapshot],
   )
@@ -257,13 +281,12 @@ function useVoiceBridge() {
 
   const startLevelMeter = useCallback(
     (stream: MediaStream) => {
-      const context = new AudioContext()
+      const context = ensureAudioContext()
       const source = context.createMediaStreamSource(stream)
       const analyser = context.createAnalyser()
       analyser.fftSize = 512
       analyser.smoothingTimeConstant = 0.45
       source.connect(analyser)
-      analyserContextRef.current = context
       const samples = new Float32Array(analyser.fftSize)
       const measure = () => {
         analyser.getFloatTimeDomainData(samples)
@@ -297,18 +320,22 @@ function useVoiceBridge() {
       }
       analyserFrameRef.current = requestAnimationFrame(measure)
     },
-    [],
+    [ensureAudioContext],
   )
 
   const stopLocalMedia = useCallback(() => {
     responseAbortRef.current?.abort()
     responseAbortRef.current = null
-    activeAudioRef.current?.pause()
-    activeAudioRef.current = null
+    try {
+      activeSourceRef.current?.stop()
+    } catch {
+      // The node had already finished playing.
+    }
+    activeSourceRef.current = null
     if (analyserFrameRef.current) cancelAnimationFrame(analyserFrameRef.current)
     analyserFrameRef.current = 0
-    void analyserContextRef.current?.close()
-    analyserContextRef.current = null
+    void audioContextRef.current?.close()
+    audioContextRef.current = null
     dataChannelRef.current?.close()
     dataChannelRef.current = null
     peerRef.current?.close()
@@ -374,6 +401,10 @@ function useVoiceBridge() {
         })
         return
       }
+
+      // Must stay above the first await: iOS only grants audio output while the
+      // click gesture is still active.
+      ensureAudioContext()
 
       updateSnapshot({ state: 'starting', detail: 'Requesting microphone access' })
       const startResponse = await fetch('/api/session/start', {
@@ -460,7 +491,7 @@ function useVoiceBridge() {
     } finally {
       setCommandPending(false)
     }
-  }, [processTranscript, startLevelMeter, stopLocalMedia, updateSnapshot])
+  }, [ensureAudioContext, processTranscript, startLevelMeter, stopLocalMedia, updateSnapshot])
 
   return { snapshot, connected, commandPending, sendCommand }
 }
@@ -737,6 +768,9 @@ function App() {
         <div className="status-block" key={snapshot.state}>
           <div className="status-ornament" aria-hidden="true">✦</div>
           <h1>{config.title}</h1>
+          {snapshot.state === 'error' && snapshot.detail ? (
+            <p className="status-reason">{snapshot.detail}</p>
+          ) : null}
           <p className="live-subtitle" dir="auto">
             {snapshot.subtitle}
           </p>

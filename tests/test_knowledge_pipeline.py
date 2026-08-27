@@ -87,6 +87,13 @@ class HeadingTreeChunkingTests(unittest.TestCase):
         for name in ("section_path", "section_id", "claim_type"):
             self.assertIn(name, fields)
             self.assertTrue(fields[name]["filterable"])
+        semantic = schema["semantic"]["configurations"][0]["prioritizedFields"]
+        keyword_fields = {
+            item["fieldName"] for item in semantic["prioritizedKeywordsFields"]
+        }
+        self.assertTrue(
+            {"product", "industry", "use_case", "tags"} <= keyword_fields
+        )
 
     def test_snapshot_round_trip_validates_3072_dimension_vectors(self):
         chunk = {
@@ -289,6 +296,16 @@ class HeadingTreeChunkingTests(unittest.TestCase):
             self.assertNotIn("status: published", chunk["content"])
         self.assertTrue(chunks[0]["section_path"].startswith("TurnB"))
 
+    def test_chunk_title_uses_specific_section_path(self):
+        document_text = "# TurnB\n\n## White Box Clarity\n\nExplainable recommendations.\n"
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            document = _write_document(tmp_path, "doc.md", document_text)
+            chunks = build_chunks([document])
+
+        self.assertEqual(chunks[0]["title"], "TurnB > White Box Clarity")
+        self.assertNotEqual(chunks[0]["title"], document.title)
+
     def test_unterminated_front_matter_fails_clearly(self):
         document_text = "---\ntitle: Sample\n\n# TurnB\n\nBody.\n"
         with tempfile.TemporaryDirectory() as directory:
@@ -311,6 +328,19 @@ class HeadingTreeChunkingTests(unittest.TestCase):
         self.assertEqual(overrides[0]["path"], ("ScanB",))
         self.assertEqual(overrides[0]["product"], "ScanB")
         self.assertTrue(overrides[0]["merge_siblings"])
+
+    def test_build_rejects_override_for_unknown_heading(self):
+        document_text = "# TurnB\n\n## Who We Are\n\nBody.\n"
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            document = _write_document(
+                tmp_path,
+                "doc.md",
+                document_text,
+                section_overrides=({"path": ("TurnB", "Missing")},),
+            )
+            with self.assertRaisesRegex(ValueError, "unknown headings"):
+                build_chunks([document])
 
 
 if __name__ == "__main__":

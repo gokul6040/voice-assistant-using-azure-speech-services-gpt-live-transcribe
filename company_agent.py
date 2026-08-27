@@ -14,6 +14,7 @@ ROUTE_SAUDI = "saudi"
 ROUTE_COMPANY = "company"
 RETRIEVAL_SINGLE = "single"
 RETRIEVAL_MULTI = "multi"
+MAX_ROUTER_SUBJECT_CHARACTERS = 100
 MAX_ROUTER_QUERY_CHARACTERS = 500
 MAX_CLARIFICATION_CHARACTERS = 300
 
@@ -158,6 +159,9 @@ Apply these principles:
 - A business or operational problem framed as something you could help with, have
   solved before, or have capability in is a company question. The same problem asked
   as a neutral request for general knowledge, with no reference to you, is not.
+- Treat TurnB's named concepts and service labels as company subjects even when the
+  user does not also say TurnB: Data to Drive, AI to Scale, AI to Consult, Consult D5,
+  White Box Clarity, and ScanB.
 
 Decisive test when a request is genuinely ambiguous: could it be answered only from
 TurnB's own approved material about itself, its products, and its delivered work?
@@ -179,6 +183,23 @@ For a company route:
   suitability, or "how can this help our company" questions.
 - For multi retrieval, return 2 to 4 focused search subqueries. Do not repeat the
   standalone query verbatim.
+- Use the standalone query for the overall request and use subqueries to preserve
+  distinct evidence facets. When the request names several problems or outcomes,
+  prefer one short subquery per problem instead of repeating every problem in each
+  broad query.
+- When a product-advisory question asks for examples, evidence, outcomes, or how the
+  product can help, search both product capabilities and TurnB's relevant delivered
+  work. Phrase historical-evidence queries as "TurnB case study" rather than
+  constraining them to ScanB, because the documented examples may predate or sit
+  outside the product.
+- For a retail question with multiple concrete problems such as stockouts, aged
+  inventory, margin erosion, or KPI monitoring, dedicate subqueries to those named
+  problems so one broad product query cannot crowd all case-study evidence out.
+- When the user asks for ScanB impact plus supporting retail examples without naming
+  particular examples, use the four available facets for: ScanB impact claims,
+  TurnB inventory-replenishment or stockout case study, TurnB aged-stock case study,
+  and TurnB retail margin-erosion case study. The answer policy already handles how
+  to qualify and interpret retrieved impact claims.
 - Set needs_clarification only when a missing fact about the questioner's company,
   goal, or referenced subject materially prevents a useful grounded answer.
 - A generic TurnB overview or ScanB explanation never needs customer clarification.
@@ -188,6 +209,7 @@ For a company route:
 Return only one JSON object with these fields:
 route, subject, standalone_query, retrieval_mode, needs_clarification,
 clarification_question, subqueries.
+Keep subject to a concise noun phrase of at most 100 characters.
 Never answer the user's substantive question."""
 
 
@@ -200,7 +222,7 @@ class QuestionRouter:
     def _parameters(self, transcript: str, history: Sequence[Any]) -> dict[str, Any]:
         return {
             "model": self.model,
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "none"},
             "instructions": ROUTER_INSTRUCTIONS,
             "max_output_tokens": 500,
             "text": {
@@ -244,8 +266,7 @@ class QuestionRouter:
             raise ValueError("router route must be saudi or company")
 
         subject = str(data.get("subject", "") or "").strip()
-        if len(subject) > 100:
-            raise ValueError("router subject is too long")
+        subject = subject[:MAX_ROUTER_SUBJECT_CHARACTERS].rstrip()
         standalone_query = str(data.get("standalone_query", "") or "").strip()
         if not standalone_query:
             standalone_query = transcript.strip()
@@ -409,6 +430,9 @@ class AzureSearchCompanyRetriever:
             query_type="semantic",
             semantic_configuration_name=self.semantic_configuration,
             filter=self.search_filter or None,
+            # Apply the approval/audience gate during HNSW traversal. This is
+            # explicit rather than relying on the index creation date's default.
+            vector_filter_mode="preFilter",
             select=select_fields,
             top=self.search_fetch_k,
         )

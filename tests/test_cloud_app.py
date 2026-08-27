@@ -110,7 +110,7 @@ class CloudVoiceServiceTests(unittest.TestCase):
             "TurnB and ScanB are brand names",
             audio_input["transcription"]["prompt"],
         )
-        self.assertNotIn("turn_detection", audio_input)
+        self.assertIsNone(audio_input["turn_detection"])
 
     def test_realtime_negotiation_mints_ephemeral_token_before_sdp(self):
         client = FakeAsyncClient(

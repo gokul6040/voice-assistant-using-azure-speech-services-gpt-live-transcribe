@@ -312,6 +312,18 @@ def _parse_heading_tree(body_text: str) -> HeadingNode:
     return root
 
 
+def _heading_paths(root: HeadingNode) -> set[tuple[str, ...]]:
+    paths: set[tuple[str, ...]] = set()
+
+    def visit(node: HeadingNode) -> None:
+        for child in node.children:
+            paths.add(child.path)
+            visit(child)
+
+    visit(root)
+    return paths
+
+
 def _render_node(node: HeadingNode, *, include_self_heading: bool = True) -> str:
     parts: list[str] = []
     if include_self_heading and node.level > 0:
@@ -673,6 +685,15 @@ def build_chunks(documents: Sequence[SourceDocument]) -> list[dict[str, Any]]:
             raise ValueError(f"Knowledge document is empty: {document.path}")
 
         overrides_by_path = _overrides_by_path(document.section_overrides)
+        unknown_override_paths = set(overrides_by_path) - _heading_paths(root)
+        if unknown_override_paths:
+            formatted = ", ".join(
+                _section_path_string(path) for path in sorted(unknown_override_paths)
+            )
+            raise ValueError(
+                f"section_overrides for {document.document_id} reference unknown headings: "
+                f"{formatted}"
+            )
         document_defaults = ResolvedMetadata(
             product=document.product,
             industry=document.industry,
@@ -708,7 +729,11 @@ def build_chunks(documents: Sequence[SourceDocument]) -> list[dict[str, Any]]:
                     "document_id": document.document_id,
                     "section_id": unit.section_id,
                     "section_path": section_path_string,
-                    "title": document.title,
+                    # Semantic ranking gives the title field the highest priority.
+                    # A document-wide title repeated on every chunk carries almost
+                    # no ranking signal, while the resolved heading path describes
+                    # exactly what this chunk can answer.
+                    "title": section_path_string or document.title,
                     "content": unit.body,
                     "product": unit.metadata.product,
                     "industry": unit.metadata.industry,
@@ -747,7 +772,11 @@ def add_embeddings(
         batch = chunks[start : start + EMBEDDING_BATCH_SIZE]
         inputs = [
             f"Title: {item['title']}\nProduct: {item['product']}\n"
-            f"Section: {item['section_path']}\n\n{item['content']}"
+            f"Industry: {item['industry'] or 'General'}\n"
+            f"Use case: {item['use_case'] or 'General'}\n"
+            f"Content type: {item['document_type']}\n"
+            f"Claim type: {item['claim_type'] or 'Informational'}\n\n"
+            f"{item['content']}"
             for item in batch
         ]
         response = client.embeddings.create(

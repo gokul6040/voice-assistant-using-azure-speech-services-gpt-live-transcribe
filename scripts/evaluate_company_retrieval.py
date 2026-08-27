@@ -29,6 +29,13 @@ def main() -> int:
         type=Path,
         default=ROOT / "knowledge" / "golden_queries.json",
     )
+    parser.add_argument(
+        "--case-id",
+        action="append",
+        default=[],
+        help="Run only the named golden case; repeat to select multiple cases.",
+    )
+    parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
 
     if not args.golden.is_file():
@@ -43,6 +50,12 @@ def main() -> int:
     if not isinstance(cases, list) or not cases:
         print("The golden set must contain a non-empty cases array.", file=sys.stderr)
         return 2
+    if args.case_id:
+        selected_ids = set(args.case_id)
+        cases = [case for case in cases if str(case.get("id") or "") in selected_ids]
+        if not cases:
+            print("No golden cases matched --case-id.", file=sys.stderr)
+            return 2
 
     settings = Settings.from_environment()
     missing = settings.missing_values()
@@ -90,6 +103,12 @@ def main() -> int:
             continue
 
         decision = router.route(question)
+        if args.verbose:
+            print(
+                f"DEBUG {case_id}: mode={decision.retrieval_mode} "
+                f"standalone={decision.standalone_query!r} "
+                f"subqueries={list(decision.subqueries)!r}"
+            )
         if decision.route != expected_route:
             print(
                 f"FAIL {case_id}: route {decision.route!r}; expected {expected_route!r}"
@@ -110,6 +129,13 @@ def main() -> int:
             failures += 1
             continue
         chunks = retriever.retrieve(decision)
+        if args.verbose:
+            for rank, chunk in enumerate(chunks, 1):
+                print(
+                    f"  {rank:02d} semantic={chunk.semantic_score!r} "
+                    f"fused={chunk.fused_score!r} section={chunk.section_id} "
+                    f"queries={list(chunk.supporting_queries)!r}"
+                )
         retrieved_ids = {chunk.section_id for chunk in chunks}
         missing_ids = expected_ids - retrieved_ids
         if missing_ids:

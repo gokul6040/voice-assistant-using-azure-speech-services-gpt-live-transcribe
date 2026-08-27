@@ -25,6 +25,10 @@ def ns(**kwargs):
     return SimpleNamespace(**kwargs)
 
 
+def cached_rules(call):
+    return call["input"][0]["content"][0]["text"]
+
+
 class FakeResponses:
     def __init__(self, outputs):
         self.outputs = list(outputs)
@@ -114,7 +118,21 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertEqual(decision.standalone_query, "Overview of TurnB company")
         self.assertIn(
             "\"your company\" when they refer to your own offering",
-            client.responses.calls[0]["instructions"],
+            cached_rules(client.responses.calls[0]),
+        )
+        self.assertEqual(
+            client.responses.calls[0]["prompt_cache_key"],
+            "voice-router-rules-v1",
+        )
+        self.assertEqual(
+            client.responses.calls[0]["prompt_cache_options"],
+            {"mode": "explicit", "ttl": "30m"},
+        )
+        self.assertEqual(
+            client.responses.calls[0]["input"][0]["content"][0][
+                "prompt_cache_breakpoint"
+            ],
+            {"mode": "explicit"},
         )
         route_format = client.responses.calls[0]["text"]["format"]
         self.assertEqual(client.responses.calls[0]["model"], "gpt-5.6-luna")
@@ -210,7 +228,7 @@ class CompanyAgentTests(unittest.TestCase):
         decision = router.route(question)
 
         self.assertEqual(decision.route, ROUTE_COMPANY)
-        instructions = client.responses.calls[0]["instructions"]
+        instructions = cached_rules(client.responses.calls[0])
         self.assertIn("You speak as TurnB's own assistant", instructions)
         self.assertIn(
             "never by whether the words \"TurnB\" or \"ScanB\" appear", instructions
@@ -221,7 +239,7 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertIn("Phrase historical-evidence queries as \"TurnB case study\"", instructions)
         self.assertIn("one short subquery per problem", instructions)
         self.assertIn("ScanB impact plus supporting retail examples", instructions)
-        self.assertIn(question, client.responses.calls[0]["input"])
+        self.assertIn(question, client.responses.calls[0]["input"][1]["content"])
 
     def test_router_uses_multi_query_for_advisory_company_question(self):
         client = FakeClient(
@@ -253,8 +271,10 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertEqual(decision.route, ROUTE_COMPANY)
         self.assertEqual(decision.retrieval_mode, RETRIEVAL_MULTI)
         self.assertEqual(len(decision.subqueries), 4)
-        self.assertIn("Recent conversation", client.responses.calls[0]["input"])
-        self.assertIn("in concise English", client.responses.calls[0]["instructions"])
+        self.assertIn(
+            "Recent conversation", client.responses.calls[0]["input"][1]["content"]
+        )
+        self.assertIn("in concise English", cached_rules(client.responses.calls[0]))
 
     def test_router_keeps_saudi_as_the_non_company_path(self):
         client = FakeClient(
@@ -298,7 +318,7 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertEqual(len(client.responses.calls), 1)
         self.assertIn(
             "subject to a concise noun phrase of at most 100 characters",
-            client.responses.calls[0]["instructions"],
+            cached_rules(client.responses.calls[0]),
         )
 
     def test_semantic_hybrid_retrieval_uses_large_embedding_k50_and_fetch20(self):
@@ -548,12 +568,21 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertEqual(call["reasoning"], {"effort": "low"})
         self.assertEqual(call["service_tier"], "priority")
         self.assertEqual(call["max_output_tokens"], 1600)
-        self.assertIn("Never invent or estimate numbers", call["instructions"])
-        self.assertIn("Please speak with our sales team", call["instructions"])
-        self.assertIn("do not have enough verified information", call["instructions"])
-        self.assertIn("Never exceed 100 words", call["instructions"])
-        self.assertIn("words for a simple", call["instructions"])
-        self.assertIn("ScanB has one approved capability", call["instructions"])
+        self.assertEqual(call["prompt_cache_key"], "voice-company-en-US-rules-v1")
+        self.assertEqual(
+            call["prompt_cache_options"], {"mode": "explicit", "ttl": "30m"}
+        )
+        self.assertEqual(
+            call["input"][0]["content"][0]["prompt_cache_breakpoint"],
+            {"mode": "explicit"},
+        )
+        rules = cached_rules(call)
+        self.assertIn("Never invent or estimate numbers", rules)
+        self.assertIn("Please speak with our sales team", rules)
+        self.assertIn("do not have enough verified information", rules)
+        self.assertIn("Never exceed 100 words", rules)
+        self.assertIn("words for a simple", rules)
+        self.assertIn("ScanB has one approved capability", call["input"][1]["content"])
         self.assertEqual(reply.route, ROUTE_COMPANY)
         self.assertTrue(reply.company_rag_used)
         self.assertEqual(reply.retrieved_chunk_ids, ("chunk-1",))

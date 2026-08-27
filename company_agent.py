@@ -17,6 +17,8 @@ RETRIEVAL_MULTI = "multi"
 MAX_ROUTER_SUBJECT_CHARACTERS = 100
 MAX_ROUTER_QUERY_CHARACTERS = 500
 MAX_CLARIFICATION_CHARACTERS = 300
+PROMPT_CACHE_OPTIONS = {"mode": "explicit", "ttl": "30m"}
+ROUTER_PROMPT_CACHE_KEY = "voice-router-rules-v1"
 
 
 ROUTER_OUTPUT_SCHEMA: dict[str, Any] = {
@@ -223,7 +225,8 @@ class QuestionRouter:
         return {
             "model": self.model,
             "reasoning": {"effort": "none"},
-            "instructions": ROUTER_INSTRUCTIONS,
+            "prompt_cache_key": ROUTER_PROMPT_CACHE_KEY,
+            "prompt_cache_options": PROMPT_CACHE_OPTIONS,
             "max_output_tokens": 500,
             "text": {
                 "format": {
@@ -233,12 +236,27 @@ class QuestionRouter:
                     "schema": ROUTER_OUTPUT_SCHEMA,
                 }
             },
-            "input": (
-                "Recent conversation:\n"
-                f"{_history_text(history)}\n\n"
-                "Current user request:\n"
-                f"{transcript.strip()}"
-            ),
+            "input": [
+                {
+                    "role": "developer",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": ROUTER_INSTRUCTIONS,
+                            "prompt_cache_breakpoint": {"mode": "explicit"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Recent conversation:\n"
+                        f"{_history_text(history)}\n\n"
+                        "Current user request:\n"
+                        f"{transcript.strip()}"
+                    ),
+                },
+            ],
         }
 
     def route(self, transcript: str, history: Sequence[Any] = ()) -> RouteDecision:

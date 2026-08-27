@@ -43,6 +43,10 @@ def ns(**kwargs):
     return SimpleNamespace(**kwargs)
 
 
+def cached_rules(call):
+    return call["input"][0]["content"][0]["text"]
+
+
 class FakeResponses:
     def __init__(self, returned_responses):
         self.returned_responses = list(returned_responses)
@@ -1164,30 +1168,45 @@ class AppTests(unittest.TestCase):
         self.assertEqual(reply.spoken_text, "Hello!")
         self.assertEqual(client.responses.calls[0]["tool_choice"], "auto")
         self.assertNotIn("include", client.responses.calls[0])
-        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "low"})
+        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "none"})
         self.assertEqual(client.responses.calls[0]["service_tier"], "priority")
         self.assertEqual(client.responses.calls[0]["max_output_tokens"], 1600)
         self.assertEqual(client.responses.calls[0]["max_tool_calls"], 1)
+        self.assertEqual(
+            client.responses.calls[0]["prompt_cache_key"],
+            "voice-web-en-US-rules-v1",
+        )
+        self.assertEqual(
+            client.responses.calls[0]["prompt_cache_options"],
+            {"mode": "explicit", "ttl": "30m"},
+        )
+        self.assertEqual(
+            client.responses.calls[0]["input"][0]["content"][0][
+                "prompt_cache_breakpoint"
+            ],
+            {"mode": "explicit"},
+        )
+        rules = cached_rules(client.responses.calls[0])
         self.assertEqual(
             client.responses.calls[0]["tools"][0]["search_context_size"], "low"
         )
         self.assertIn(
             "do not search automatically for every turn",
-            client.responses.calls[0]["instructions"],
+            rules,
         )
         self.assertIn(
             "no more than four distinct websites",
-            client.responses.calls[0]["instructions"],
+            rules,
         )
         self.assertIn(
             "Do not add unsolicited suggestions",
-            client.responses.calls[0]["instructions"],
+            rules,
         )
         self.assertIn(
             "ask one brief natural clarification question only",
-            client.responses.calls[0]["instructions"],
+            rules,
         )
-        self.assertIn("Saudi laws or regulations", client.responses.calls[0]["instructions"])
+        self.assertIn("Saudi laws or regulations", rules)
         self.assertEqual(
             client.responses.calls[0]["tools"][0]["user_location"],
             {
@@ -1367,7 +1386,7 @@ class AppTests(unittest.TestCase):
             {"role": "user", "content": "How much does it cost?"},
         )
         self.assertEqual(
-            client.responses.calls[0]["input"][1],
+            client.responses.calls[0]["input"][2],
             {"role": "assistant", "content": "Project A is the first project."},
         )
 
@@ -1488,7 +1507,7 @@ class AppTests(unittest.TestCase):
             ],
         )
         self.assertTrue(reply.web_search_used)
-        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "low"})
+        self.assertEqual(client.responses.calls[0]["reasoning"], {"effort": "none"})
         self.assertEqual(client.responses.calls[0]["service_tier"], "priority")
         self.assertEqual(client.responses.calls[0]["max_tool_calls"], 1)
 

@@ -35,6 +35,8 @@ SUPPORTED_LANGUAGES = ("ar-SA", "en-US", "ml-IN")
 OPENAI_TRANSCRIPTION_LANGUAGES = ("ar", "en", "ml")
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
 OPENAI_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
+PROMPT_CACHE_OPTIONS = {"mode": "explicit", "ttl": "30m"}
+PROMPT_CACHE_VERSION = "v1"
 DOMAIN_TRANSCRIPTION_KEYWORDS = (
     "TurnB",
     "ScanB",
@@ -1065,18 +1067,14 @@ Rules:
 
 def company_language_instruction(
     locale: str,
-    prepared: PreparedCompanyTurn,
+    prepared: PreparedCompanyTurn | None = None,
 ) -> str:
     """Build the strict evidence-only instruction for a TurnB/ScanB reply."""
     if locale not in LANGUAGE_DETAILS:
         raise VoiceDemoError(f"Unsupported detected language: {locale or 'unknown'}")
 
     language, writing_style = LANGUAGE_DETAILS[locale]
-    evidence = format_company_evidence(prepared.chunks)
-    if not evidence:
-        evidence = "(No relevant approved TurnB evidence was retrieved.)"
-    decision = prepared.decision
-    return f"""You are the multilingual voice assistant for TurnB and its product ScanB.
+    instruction = f"""You are the multilingual voice assistant for TurnB and its product ScanB.
 
 Required response language: {language}
 Required response locale: {locale}
@@ -1137,8 +1135,23 @@ Grounding rules — these rules are mandatory:
     question. Never exceed 100 words unless the user explicitly asks for a detailed,
     comprehensive, or step-by-step answer. Preserve essential figures, distinctions,
     limitations, and impact-claim caveats within that limit; omit secondary detail.
+"""
 
-Resolved subject: {decision.subject or 'TurnB or ScanB'}
+    if prepared is None:
+        return instruction
+    return f"""{instruction}
+
+{company_evidence_instruction(prepared)}
+"""
+
+
+def company_evidence_instruction(prepared: PreparedCompanyTurn) -> str:
+    """Build the dynamic company context that must stay outside the prompt cache."""
+    evidence = format_company_evidence(prepared.chunks)
+    if not evidence:
+        evidence = "(No relevant approved TurnB evidence was retrieved.)"
+    decision = prepared.decision
+    return f"""Resolved subject: {decision.subject or 'TurnB or ScanB'}
 Resolved standalone question: {decision.standalone_query}
 
 COMPANY EVIDENCE:
@@ -1186,6 +1199,35 @@ def conversation_input(
         messages.append({"role": "user", "content": turn.user_text})
         messages.append({"role": "assistant", "content": turn.assistant_text})
     messages.append({"role": "user", "content": transcript})
+    return messages
+
+
+def prompt_cached_conversation_input(
+    rules: str,
+    transcript: str,
+    history: Sequence[ConversationTurn] = (),
+    dynamic_context: str = "",
+) -> list[dict[str, Any]]:
+    """Put stable rules behind an explicit cache breakpoint before dynamic input."""
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "developer",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": rules,
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                }
+            ],
+        }
+    ]
+    if dynamic_context:
+        messages.append({"role": "developer", "content": dynamic_context})
+    conversation = conversation_input(transcript, history)
+    if isinstance(conversation, str):
+        messages.append({"role": "user", "content": conversation})
+    else:
+        messages.extend(conversation)
     return messages
 
 
@@ -2577,19 +2619,31 @@ class WebGroundedAssistant:
         prepared: PreparedCompanyTurn | None = None,
     ) -> dict[str, Any]:
         is_company = prepared is not None and prepared.route == ROUTE_COMPANY
+        rules = (
+            company_language_instruction(locale)
+            if is_company
+            else language_instruction(locale)
+        )
+        cache_route = "company" if is_company else "web"
         parameters: dict[str, Any] = {
             "model": self.settings.azure_openai_deployment,
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "low" if is_company else "none"},
             "service_tier": "priority",
+            "prompt_cache_key": (
+                f"voice-{cache_route}-{locale}-rules-{PROMPT_CACHE_VERSION}"
+            ),
+            "prompt_cache_options": PROMPT_CACHE_OPTIONS,
             "max_output_tokens": 1600,
-            "input": conversation_input(transcript, history),
+            "input": prompt_cached_conversation_input(
+                rules,
+                transcript,
+                history,
+                company_evidence_instruction(prepared) if is_company else "",
+            ),
         }
-        if is_company:
-            parameters["instructions"] = company_language_instruction(locale, prepared)
-        else:
+        if not is_company:
             parameters.update(
                 {
-                    "instructions": language_instruction(locale),
                     "tools": [web_search_tool(self.settings)],
                     "tool_choice": "auto",
                     "max_tool_calls": 1,

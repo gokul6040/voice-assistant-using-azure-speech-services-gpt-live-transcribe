@@ -165,7 +165,7 @@ function useVoiceBridge() {
         context.decodeAudioData(
           bytes.buffer,
           (buffer) => {
-            if (!activeRef.current) {
+            if (!activeRef.current || context.state === 'closed') {
               resolve()
               return
             }
@@ -267,6 +267,9 @@ function useVoiceBridge() {
       } catch (error) {
         if (controller.signal.aborted || !activeRef.current) return
         processingRef.current = false
+        // The turn failed, but the session is still live: unmute so the next
+        // question is heard instead of silently dropped.
+        setMicrophoneEnabled(true)
         updateSnapshot({
           state: 'error',
           detail: error instanceof Error ? error.message : 'The voice service failed',
@@ -334,7 +337,7 @@ function useVoiceBridge() {
     activeSourceRef.current = null
     if (analyserFrameRef.current) cancelAnimationFrame(analyserFrameRef.current)
     analyserFrameRef.current = 0
-    void audioContextRef.current?.close()
+    void audioContextRef.current?.close().catch(() => undefined)
     audioContextRef.current = null
     dataChannelRef.current?.close()
     dataChannelRef.current = null

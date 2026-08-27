@@ -147,6 +147,18 @@ class CloudVoiceServiceTests(unittest.TestCase):
         self.assertEqual(len(first.memory.turns), 1)
         self.assertEqual(second.memory.turns, ())
 
+    def test_greeting_audio_is_cached_without_adding_conversation_memory(self):
+        service = self.make_service()
+        service.start_session("browser-1")
+
+        greeting = service.greeting_audio()
+        repeated = service.greeting_audio()
+
+        self.assertEqual(greeting["mimeType"], "audio/mpeg")
+        self.assertIn("Saudi Arabia or TurnB", greeting["subtitle"])
+        self.assertEqual(greeting, repeated)
+        self.assertEqual(service.get_session("browser-1").memory.turns, ())
+
     def test_stream_returns_ordered_audio_and_commits_memory(self):
         service = self.make_service()
         service.start_session("browser-1")

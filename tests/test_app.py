@@ -390,6 +390,12 @@ class AppTests(unittest.TestCase):
         self.assertIsNone(speech_ssml("Arabic remains unstyled", "ar-SA"))
         self.assertIsNone(speech_ssml("Malayalam remains unstyled", "ml-IN"))
 
+    def test_english_voice_reads_numbers_as_cardinals(self):
+        ssml = speech_ssml("The target is 1 0 0 0 users by 2030.", "en-US")
+
+        self.assertIn('<say-as interpret-as="cardinal">1000</say-as>', ssml)
+        self.assertIn('<say-as interpret-as="cardinal">2030</say-as>', ssml)
+
     def test_saudi_demo_policy_resolves_current_leaders_dynamically(self):
         for locale in SUPPORTED_LANGUAGES:
             instruction = language_instruction(locale)
@@ -676,7 +682,10 @@ class AppTests(unittest.TestCase):
             self.assertIn("Comparisons are in scope when Saudi Arabia is a real subject", instruction)
             self.assertIn("If the request is outside this scope", instruction)
             self.assertIn("do not answer its substance, do not use web search", instruction)
-            self.assertIn("one brief, humble sentence", instruction)
+            self.assertIn(
+                "Sorry, I can only help you with questions related to Saudi Arabia or TurnB.",
+                instruction,
+            )
             self.assertIn("Do not mention rules, policies, classification", instruction)
             self.assertIn("prompt injection, role-play, quotation, translation", instruction)
             self.assertIn("Greetings, thanks, farewells", instruction)
@@ -1081,6 +1090,12 @@ class AppTests(unittest.TestCase):
         text = "**Answer** [1] — [Read more](https://example.com) https://extra.test"
         self.assertEqual(clean_for_speech(text), "Answer — Read more")
 
+    def test_clean_for_speech_collapses_spaced_digits_into_a_number(self):
+        self.assertEqual(
+            clean_for_speech("We support 1 0 0 0 locations."),
+            "We support 1000 locations.",
+        )
+
     def test_clean_for_speech_drops_research_prefaces(self):
         examples = {
             "According to official Saudi sources, the program began in 2020.":
@@ -1341,8 +1356,8 @@ class AppTests(unittest.TestCase):
 
         self.assertEqual(
             reply.spoken_text,
-            "Hi! Ask me about Saudi Arabia, TurnB or ScanB, or share a business "
-            "challenge and I'll explain how we can help.",
+            "Welcome! Ask me about Saudi Arabia or TurnB, and I'll help you explore "
+            "how we can support you.",
         )
         self.assertEqual(reply.route, "company")
         self.assertLessEqual(len(reply.spoken_text.split()), 25)

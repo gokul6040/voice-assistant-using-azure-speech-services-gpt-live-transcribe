@@ -38,6 +38,10 @@ WEB_ROOT = PROJECT_ROOT / "dist"
 SESSION_TTL_SECONDS = 60 * 60
 MAX_TRANSCRIPT_CHARACTERS = 8_000
 STREAM_SENTINEL = object()
+SESSION_GREETING = (
+    "Welcome! Ask me about Saudi Arabia or TurnB, and I'll help you explore "
+    "how we can support you."
+)
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -184,6 +188,8 @@ class CloudVoiceService:
         self.max_sessions = max_sessions
         self._sessions: dict[str, CloudSession] = {}
         self._lock = threading.RLock()
+        self._greeting_audio: bytes | None = None
+        self._greeting_lock = threading.Lock()
 
     @classmethod
     def from_environment(cls) -> "CloudVoiceService":
@@ -261,6 +267,18 @@ class CloudVoiceService:
             session.active = False
             session.cancel_event.set()
             session.memory.clear()
+
+    def greeting_audio(self) -> dict[str, str]:
+        """Create the short welcome without adding a synthetic turn to memory."""
+        with self._greeting_lock:
+            if self._greeting_audio is None:
+                self._greeting_audio = self.speech.synthesize_mp3(SESSION_GREETING, "en-US")
+            audio = self._greeting_audio
+        return {
+            "audio": base64.b64encode(audio).decode("ascii"),
+            "mimeType": "audio/mpeg",
+            "subtitle": SESSION_GREETING,
+        }
 
     def stream_answer(self, session_id: str, transcript: str) -> Iterator[bytes]:
         session = self.get_session(session_id)
@@ -469,6 +487,14 @@ async def stop_session(request: Request) -> dict[str, bool]:
     except VoiceDemoError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True}
+
+
+@app.post("/api/session/greeting")
+def session_greeting(request: Request) -> dict[str, str]:
+    try:
+        return _service(request).greeting_audio()
+    except VoiceDemoError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/realtime/session")

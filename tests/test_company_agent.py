@@ -671,7 +671,7 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertEqual(call["reasoning"], {"effort": "low"})
         self.assertEqual(call["service_tier"], "priority")
         self.assertEqual(call["max_output_tokens"], 1600)
-        self.assertEqual(call["prompt_cache_key"], "voice-company-en-US-rules-v3")
+        self.assertEqual(call["prompt_cache_key"], "voice-company-en-US-rules-v5")
         self.assertEqual(
             call["prompt_cache_options"], {"mode": "explicit", "ttl": "30m"}
         )
@@ -681,7 +681,7 @@ class CompanyAgentTests(unittest.TestCase):
         )
         rules = cached_rules(call)
         self.assertIn("Never invent or estimate numbers", rules)
-        self.assertIn("Please speak with our sales team", rules)
+        self.assertIn("sales team for an accurate answer", rules)
         self.assertIn("do not have enough verified information", rules)
         self.assertIn("Never exceed 100 words", rules)
         self.assertIn("words for a simple", rules)
@@ -749,8 +749,11 @@ class CompanyAgentTests(unittest.TestCase):
 
         self.assertIn("No relevant approved TurnB evidence", instruction)
         self.assertIn("do not have enough verified information", instruction)
-        self.assertIn("Please speak with our sales team", instruction)
-        self.assertIn("Do not fill the gap", instruction)
+        self.assertIn("sales team for an accurate answer", instruction)
+        self.assertIn("Do not fill the gap", " ".join(instruction.split()))
+        self.assertIn("Never turn loosely related evidence", instruction)
+        self.assertIn("do not answer the supported fragment", instruction)
+        self.assertIn('Do not change "I" to "we"', instruction)
 
     def test_no_company_evidence_returns_deterministic_reply_without_answer_model(self):
         prepared = PreparedCompanyTurn(
@@ -771,7 +774,11 @@ class CompanyAgentTests(unittest.TestCase):
         reply = assistant.answer("Tell me the unknown detail", "en-US")
 
         self.assertEqual(client.responses.calls, [])
-        self.assertIn("don't have enough information", reply.spoken_text)
+        self.assertEqual(
+            reply.spoken_text,
+            "Sorry, I don't have enough verified information about that. Please "
+            "speak with our sales team for an accurate answer.",
+        )
         self.assertEqual(reply.route, ROUTE_COMPANY)
         self.assertFalse(reply.company_rag_used)
         self.assertFalse(reply.web_search_used)

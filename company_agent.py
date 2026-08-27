@@ -17,8 +17,15 @@ RETRIEVAL_MULTI = "multi"
 MAX_ROUTER_SUBJECT_CHARACTERS = 100
 MAX_ROUTER_QUERY_CHARACTERS = 500
 MAX_CLARIFICATION_CHARACTERS = 300
+MAX_COMPANY_DISCOVERY_QUESTIONS = 3
 PROMPT_CACHE_OPTIONS = {"mode": "explicit", "ttl": "30m"}
-ROUTER_PROMPT_CACHE_KEY = "voice-router-rules-v1"
+ROUTER_PROMPT_CACHE_KEY = "voice-router-rules-v4"
+
+CLARIFICATION_FALLBACKS = {
+    "en-US": "What is the main problem or priority you want to improve?",
+    "ar-SA": "ما المشكلة أو الأولوية الرئيسية التي تريد تحسينها؟",
+    "ml-IN": "നിങ്ങൾ മെച്ചപ്പെടുത്താൻ ആഗ്രഹിക്കുന്ന പ്രധാന പ്രശ്നമോ മുൻഗണനയോ എന്താണ്?",
+}
 
 
 ROUTER_OUTPUT_SCHEMA: dict[str, Any] = {
@@ -122,12 +129,57 @@ def _history_text(history: Sequence[Any], *, limit: int = 6) -> str:
     lines: list[str] = []
     for turn in history[-limit:]:
         route = str(_value(turn, "route", "") or "")
+        discovery_label = (
+            " [adaptive discovery question]"
+            if bool(_value(turn, "is_company_discovery_question", False))
+            else ""
+        )
         lines.append(f"User: {str(_value(turn, 'user_text', '') or '').strip()}")
         lines.append(
-            f"Assistant{f' [{route}]' if route else ''}: "
+            f"Assistant{f' [{route}]' if route else ''}{discovery_label}: "
             f"{str(_value(turn, 'assistant_text', '') or '').strip()}"
         )
     return "\n".join(lines)
+
+
+def company_discovery_question_count(history: Sequence[Any]) -> int:
+    """Count explicitly tracked discovery questions in this temporary session."""
+    marked_turns = sum(
+        1
+        for turn in history
+        if bool(_value(turn, "is_company_discovery_question", False))
+    )
+    cumulative_count = max(
+        (
+            int(_value(turn, "company_discovery_questions_asked", 0) or 0)
+            for turn in history
+        ),
+        default=0,
+    )
+    return max(marked_turns, cumulative_count)
+
+
+def _dominant_script_locale(text: str) -> str:
+    counts = {"ar-SA": 0, "en-US": 0, "ml-IN": 0}
+    for character in text:
+        codepoint = ord(character)
+        if (
+            0x0600 <= codepoint <= 0x06FF
+            or 0x0750 <= codepoint <= 0x077F
+            or 0x08A0 <= codepoint <= 0x08FF
+            or 0xFB50 <= codepoint <= 0xFDFF
+            or 0xFE70 <= codepoint <= 0xFEFF
+        ):
+            counts["ar-SA"] += 1
+        elif 0x0D00 <= codepoint <= 0x0D7F:
+            counts["ml-IN"] += 1
+        elif (
+            "A" <= character <= "Z"
+            or "a" <= character <= "z"
+            or 0x00C0 <= codepoint <= 0x024F
+        ):
+            counts["en-US"] += 1
+    return max(counts, key=counts.get)
 
 
 ROUTER_INSTRUCTIONS = """You are the mandatory first-stage router for a voice assistant.
@@ -202,11 +254,37 @@ For a company route:
   TurnB inventory-replenishment or stockout case study, TurnB aged-stock case study,
   and TurnB retail margin-erosion case study. The answer policy already handles how
   to qualify and interpret retrieved impact claims.
-- Set needs_clarification only when a missing fact about the questioner's company,
-  goal, or referenced subject materially prevents a useful grounded answer.
-- A generic TurnB overview or ScanB explanation never needs customer clarification.
+- Treat customer discovery as adaptive, not as a fixed questionnaire. First use all
+  useful context already present in the current request and recent conversation.
+- Set needs_clarification only for an advisory request when one missing fact
+  materially prevents a useful, tailored TurnB answer. Ask zero questions whenever
+  the user has already supplied enough context to search and recommend a starting
+  point. A concrete problem or desired outcome plus usable business context is
+  normally enough.
+- For a broad request such as "How can TurnB help me/us/my company?", a job title,
+  company name, or industry by itself is not enough. If neither the current request
+  nor recent user context contains a concrete problem, priority, process, or desired
+  outcome, set needs_clarification to true and ask for the main problem or priority.
+  This rule is mandatory even though a generic service overview could be retrieved.
+- Choose the highest-value missing fact for the next answer. Usually the main
+  business problem or desired outcome matters most, followed by the kind of business
+  or industry. Ask for the user's role only when it would change the recommendation.
+  A company name is optional and must never be required.
+- Ask at most one brief, natural discovery question in a turn. It may combine two
+  tightly related essentials, such as business type and main challenge, when that
+  avoids unnecessary back-and-forth. Do not request confidential customer,
+  financial, credential, or proprietary data.
+- The supplied discovery-question count is a hard session limit, not a target. Never
+  ask another discovery question once it reaches 3. After every user answer,
+  reassess from scratch and stop immediately if there is enough context; do not ask
+  a second or third question merely because the allowance remains.
+- Never clarify a concrete business problem, a focused factual question, a request
+  for a case study, or a generic TurnB/ScanB overview when a useful grounded answer
+  can already be retrieved. If the discovery limit is exhausted, retrieve and give
+  the best restrained answer supported by the available context.
 - When clarification is required, write exactly one short natural question in the
-  user's latest language.
+  user's latest language. Do not add an explanation, service list, or tentative
+  answer around it.
 
 Return only one JSON object with these fields:
 route, subject, standalone_query, retrieval_mode, needs_clarification,
@@ -222,6 +300,16 @@ class QuestionRouter:
         self.max_subqueries = max(1, max_subqueries)
 
     def _parameters(self, transcript: str, history: Sequence[Any]) -> dict[str, Any]:
+        discovery_count = min(
+            company_discovery_question_count(history),
+            MAX_COMPANY_DISCOVERY_QUESTIONS,
+        )
+        latest_locale = _dominant_script_locale(transcript)
+        latest_language = {
+            "en-US": "English",
+            "ar-SA": "Arabic",
+            "ml-IN": "Malayalam",
+        }[latest_locale]
         return {
             "model": self.model,
             "reasoning": {"effort": "none"},
@@ -252,6 +340,11 @@ class QuestionRouter:
                     "content": (
                         "Recent conversation:\n"
                         f"{_history_text(history)}\n\n"
+                        "Adaptive company discovery questions already asked: "
+                        f"{discovery_count} of {MAX_COMPANY_DISCOVERY_QUESTIONS}.\n\n"
+                        "Latest user language: "
+                        f"{latest_language}. Any clarification question must be "
+                        f"entirely in {latest_language}.\n\n"
                         "Current user request:\n"
                         f"{transcript.strip()}"
                     ),
@@ -261,6 +354,7 @@ class QuestionRouter:
 
     def route(self, transcript: str, history: Sequence[Any] = ()) -> RouteDecision:
         last_error: BaseException | None = None
+        discovery_count = company_discovery_question_count(history)
         for _attempt in range(2):
             try:
                 response = self.client.responses.create(
@@ -268,14 +362,24 @@ class QuestionRouter:
                 )
                 raw = str(_value(response, "output_text", "") or "")
                 data = json.loads(_clean_json_text(raw))
-                return self._validate(data, transcript)
+                return self._validate(
+                    data,
+                    transcript,
+                    discovery_question_count=discovery_count,
+                )
             except (json.JSONDecodeError, TypeError, ValueError, KeyError) as exc:
                 last_error = exc
         raise CompanyAgentError(
             "The question router returned an invalid decision."
         ) from last_error
 
-    def _validate(self, data: Any, transcript: str) -> RouteDecision:
+    def _validate(
+        self,
+        data: Any,
+        transcript: str,
+        *,
+        discovery_question_count: int = 0,
+    ) -> RouteDecision:
         if not isinstance(data, dict):
             raise ValueError("router output must be an object")
 
@@ -306,6 +410,10 @@ class QuestionRouter:
             raise ValueError("clarification question is too long")
         if needs_clarification and not clarification_question:
             raise ValueError("a clarification question is required")
+        if needs_clarification:
+            expected_locale = _dominant_script_locale(transcript)
+            if _dominant_script_locale(clarification_question) != expected_locale:
+                clarification_question = CLARIFICATION_FALLBACKS[expected_locale]
 
         subqueries: list[str] = []
         raw_subqueries = data.get("subqueries", []) or []
@@ -327,8 +435,12 @@ class QuestionRouter:
             needs_clarification = False
             clarification_question = ""
             subqueries = []
-        elif retrieval_mode == RETRIEVAL_MULTI and not subqueries:
-            retrieval_mode = RETRIEVAL_SINGLE
+        else:
+            if discovery_question_count >= MAX_COMPANY_DISCOVERY_QUESTIONS:
+                needs_clarification = False
+                clarification_question = ""
+            if retrieval_mode == RETRIEVAL_MULTI and not subqueries:
+                retrieval_mode = RETRIEVAL_SINGLE
 
         return RouteDecision(
             route=route,

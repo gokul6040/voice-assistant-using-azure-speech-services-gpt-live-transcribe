@@ -1,0 +1,295 @@
+{
+  "generated_at_utc": "2026-08-27T11:49:55.881718+00:00",
+  "sessions": [
+    {
+      "session": 1,
+      "name": "Consumer lending risk",
+      "purpose": "Starts with role and industry but no problem; should ask one useful question.",
+      "expected_first_discovery": true,
+      "discovery_question_count": 1,
+      "grounded_answer_count": 2,
+      "checks": {
+        "no_errors": true,
+        "all_routes_company": true,
+        "discovery_within_maximum": true,
+        "first_turn_discovery_as_expected": true,
+        "at_least_one_grounded_answer": true,
+        "answers_within_voice_limit": true,
+        "response_languages_match": true
+      },
+      "passed": true,
+      "turns": [
+        {
+          "turn": 1,
+          "user": "Hi, I'm Priya, strategy lead at a consumer lending company. How can TurnB help us?",
+          "assistant": "What is your main priority right now—for example, improving risk decisions, reducing operational effort, increasing customer retention, or improving reporting and forecasting?",
+          "word_count": 22,
+          "elapsed_seconds": 6.529,
+          "route": "company",
+          "company_rag_used": false,
+          "retrieved_chunk_count": 0,
+          "discovery_question": true,
+          "error": ""
+        },
+        {
+          "turn": 2,
+          "user": "Our main issue is slow credit-risk reviews and spotting suspicious applications.",
+          "assistant": "We could help streamline credit-risk reviews through automated document processing and workflow prioritization, apply risk scoring and predictive models, and use AI-driven anomaly detection to flag suspicious applications. A sensible starting point would be a focused pilot using your historical application and review data; this is a possible fit, not a guaranteed outcome.",
+          "word_count": 53,
+          "elapsed_seconds": 9.65,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        },
+        {
+          "turn": 3,
+          "user": "What would you suggest as a sensible first step?",
+          "assistant": "We suggest a focused pilot using historical application and review data. Start by automating document processing, testing risk scoring, and flagging anomalous applications for human review. This can validate accuracy, workflow fit, and explainable recommendations before moving toward production.",
+          "word_count": 39,
+          "elapsed_seconds": 6.557,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        }
+      ]
+    },
+    {
+      "session": 2,
+      "name": "Multi-location retail inventory",
+      "purpose": "Provides enough context immediately; should retrieve without discovery.",
+      "expected_first_discovery": false,
+      "discovery_question_count": 0,
+      "grounded_answer_count": 3,
+      "checks": {
+        "no_errors": true,
+        "all_routes_company": true,
+        "discovery_within_maximum": true,
+        "first_turn_discovery_as_expected": true,
+        "at_least_one_grounded_answer": true,
+        "answers_within_voice_limit": true,
+        "response_languages_match": true
+      },
+      "passed": true,
+      "turns": [
+        {
+          "turn": 1,
+          "user": "Hi, I manage operations for a retailer with 25 stores. We face stockouts, aged inventory, and slow reporting. How can TurnB and ScanB help?",
+          "assistant": "We could be a strong fit for your 25-store operation. We can automate SKU-level replenishment using demand, lead times, and display quantities; identify aged stock through FIFO-based analysis and clearance tracking; and use ScanB dashboards and daily alerts to accelerate reporting. We recommend starting with a focused category pilot across selected stores, measuring stockouts, aged inventory, and reporting effort before scaling.",
+          "word_count": 61,
+          "elapsed_seconds": 7.438,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        },
+        {
+          "turn": 2,
+          "user": "Do you have any relevant delivered examples or evidence?",
+          "assistant": "Yes. For a multi-location retailer, we report reducing average aged stock by 17% over six months using FIFO-based age tracking, real-time dashboards, and clearance targets. In another retail engagement, automated replenishment reduced manual workload by 67% while reducing stockouts and overstocking. ScanB materials also report 2× faster decision-making, from weekly reporting to same-day action; these are reported results, not guarantees.",
+          "word_count": 60,
+          "elapsed_seconds": 7.13,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        },
+        {
+          "turn": 3,
+          "user": "Give me a small starting plan for a pilot.",
+          "assistant": "Start with a 45-minute discovery call to map your data, then select one product category across a small group of stores. We’ll demo ScanB using your own SKUs and store data, then run that area live with AI alerts for stockouts, aged inventory, and reporting exceptions. Track those three measures before considering expansion.",
+          "word_count": 53,
+          "elapsed_seconds": 6.996,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        }
+      ]
+    },
+    {
+      "session": 3,
+      "name": "Real-estate portfolio forecasting",
+      "purpose": "Tests a well-specified analytical problem and contextual follow-ups.",
+      "expected_first_discovery": false,
+      "discovery_question_count": 0,
+      "grounded_answer_count": 3,
+      "checks": {
+        "no_errors": true,
+        "all_routes_company": true,
+        "discovery_within_maximum": true,
+        "first_turn_discovery_as_expected": true,
+        "at_least_one_grounded_answer": true,
+        "answers_within_voice_limit": true,
+        "response_languages_match": true
+      },
+      "passed": true,
+      "turns": [
+        {
+          "turn": 1,
+          "user": "Hi, I'm a portfolio manager at a real-estate company. We need better revenue forecasting and live occupancy visibility. How could TurnB help?",
+          "assistant": "We could unify and standardize your lease data, then build Copilot-enabled Power BI dashboards showing real-time revenue collection, leasing pipeline, and occupancy trends. Machine-learning models can provide 12-month portfolio-revenue forecasts, while tenant-churn risk scores support proactive retention and revenue decisions. A focused pilot using one portfolio segment would be a sensible starting point.",
+          "word_count": 53,
+          "elapsed_seconds": 9.201,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        },
+        {
+          "turn": 2,
+          "user": "Have you delivered anything similar before?",
+          "assistant": "Yes. For an Abu Dhabi real-estate organization managing residential and commercial properties, we built a unified lease-data warehouse, Copilot-enabled Power BI dashboards, real-time revenue, leasing-pipeline and occupancy views, 12-month revenue forecasting, and tenant-churn risk scoring. We report that this enabled on-demand insights, reduced manual reporting, restored data integrity, and supported proactive retention and revenue management.",
+          "word_count": 55,
+          "elapsed_seconds": 5.069,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        },
+        {
+          "turn": 3,
+          "user": "What should the first phase focus on?",
+          "assistant": "The first phase should be a focused pilot: unify and clean lease data for one portfolio segment, establish validation rules and consistent definitions, then deliver a Power BI dashboard for revenue collection, leasing pipeline, and occupancy trends. Once that foundation is trusted, we can add 12-month revenue forecasting and tenant-churn risk scoring.",
+          "word_count": 52,
+          "elapsed_seconds": 6.472,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        }
+      ]
+    },
+    {
+      "session": 4,
+      "name": "Distribution planning",
+      "purpose": "Starts broadly and supplies the operating problem after discovery.",
+      "expected_first_discovery": true,
+      "discovery_question_count": 1,
+      "grounded_answer_count": 2,
+      "checks": {
+        "no_errors": true,
+        "all_routes_company": true,
+        "discovery_within_maximum": true,
+        "first_turn_discovery_as_expected": true,
+        "at_least_one_grounded_answer": true,
+        "answers_within_voice_limit": true,
+        "response_languages_match": true
+      },
+      "passed": true,
+      "turns": [
+        {
+          "turn": 1,
+          "user": "Hi, I'm the commercial director at a distribution company. How can TurnB help me?",
+          "assistant": "What is your main priority right now—improving sales performance, reducing inventory and stockouts, increasing margins, or something else?",
+          "word_count": 18,
+          "elapsed_seconds": 2.022,
+          "route": "company",
+          "company_rag_used": false,
+          "retrieved_chunk_count": 0,
+          "discovery_question": true,
+          "error": ""
+        },
+        {
+          "turn": 2,
+          "user": "We rely on manual weekly reports and our demand forecasts are often inaccurate.",
+          "assistant": "We could help replace manual weekly reporting with a centralized Power BI dashboard, standardized metrics, automated summaries, and natural-language questions. For forecasting, we can combine historical sales, seasonality, pipeline activity, market shifts, and economic factors. A focused pilot covering one product category or region would be a sensible starting point to validate data quality and forecast usefulness.",
+          "word_count": 57,
+          "elapsed_seconds": 7.035,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        },
+        {
+          "turn": 3,
+          "user": "Can you turn that into a short practical plan?",
+          "assistant": "Start with a focused pilot for one product category or region. We would first consolidate relevant sales and operational data and standardize reporting metrics; then build a centralized Power BI dashboard with automated weekly summaries and early-warning indicators; finally, develop demand forecasts using historical trends, seasonality, pipeline activity, market shifts, and economic factors. This is a possible fit, with pilot results guiding broader rollout.",
+          "word_count": 64,
+          "elapsed_seconds": 7.772,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        }
+      ]
+    },
+    {
+      "session": 5,
+      "name": "Global partner support",
+      "purpose": "Tests AI workflow advice and evidence retrieval without unnecessary questions.",
+      "expected_first_discovery": false,
+      "discovery_question_count": 0,
+      "grounded_answer_count": 3,
+      "checks": {
+        "no_errors": true,
+        "all_routes_company": true,
+        "discovery_within_maximum": true,
+        "first_turn_discovery_as_expected": true,
+        "at_least_one_grounded_answer": true,
+        "answers_within_voice_limit": true,
+        "response_languages_match": true
+      },
+      "passed": true,
+      "turns": [
+        {
+          "turn": 1,
+          "user": "Hi, I lead partner operations at a technology company. Onboarding and supporting our global partner network is too manual. How can TurnB help?",
+          "assistant": "We can help automate onboarding and support through three actions: map bottlenecks and duplicate documentation, deploy specialized AI agents with secure routing and expert escalation, and create governed support playbooks with monitoring. We recommend starting with a focused pilot for one onboarding stage or high-volume request type. In comparable work, we report faster onboarding, 24/7 coverage, and 75% of requests auto-classified and answered within three months.",
+          "word_count": 66,
+          "elapsed_seconds": 8.614,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        },
+        {
+          "turn": 2,
+          "user": "Have you built a similar AI-powered support solution?",
+          "assistant": "Yes. We built an LLM-powered AI agent in Copilot Studio for a global technology partner program. It used governed playbooks, confidence scoring, RAG, system connections, and human escalation. We report that 75% of requests were auto-classified and answered in the first three months, with first-response time reduced from hours to minutes.",
+          "word_count": 51,
+          "elapsed_seconds": 8.119,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        },
+        {
+          "turn": 3,
+          "user": "What is a realistic way to begin?",
+          "assistant": "A realistic start is a focused pilot around one high-volume request type or onboarding stage. We would analyze historical requests, define governed playbooks and escalation rules, then deploy an AI agent with confidence scoring and human handoff. After monitoring accuracy and feedback, we could refine the pilot before considering broader rollout.",
+          "word_count": 51,
+          "elapsed_seconds": 7.062,
+          "route": "company",
+          "company_rag_used": true,
+          "retrieved_chunk_count": 10,
+          "discovery_question": false,
+          "error": ""
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "sessions": 5,
+    "passed_sessions": 5,
+    "turns": 15,
+    "successful_turns": 15,
+    "grounded_answers": 13,
+    "discovery_questions": 2,
+    "average_latency_seconds": 7.044,
+    "median_latency_seconds": 7.062
+  }
+}

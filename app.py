@@ -37,6 +37,7 @@ OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
 OPENAI_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
 PROMPT_CACHE_OPTIONS = {"mode": "explicit", "ttl": "30m"}
 PROMPT_CACHE_VERSION = "v1"
+COMPANY_PROMPT_CACHE_VERSION = "v3"
 DOMAIN_TRANSCRIPTION_KEYWORDS = (
     "TurnB",
     "ScanB",
@@ -498,6 +499,7 @@ class AssistantReply:
     route: str = ROUTE_SAUDI
     company_rag_used: bool = False
     retrieved_chunk_ids: tuple[str, ...] = ()
+    is_company_discovery_question: bool = False
 
 
 def _normalize_fast_phrase(text: str) -> str:
@@ -586,6 +588,75 @@ class ConversationTurn:
     user_text: str
     assistant_text: str
     route: str = ROUTE_SAUDI
+    is_company_discovery_question: bool = False
+    company_discovery_questions_asked: int = 0
+
+
+_FAST_CAPABILITY_QUESTIONS = {
+    "what can you help me with",
+    "what all can you help me with",
+    "what can i ask you",
+    "what can you do",
+    "what do you help with",
+    "how can you help",
+    "how can you help me",
+    "how can you assist me",
+    "ماذا يمكنني أن أسألك",
+    "بماذا يمكنك مساعدتي",
+    "ما الذي يمكنك مساعدتي فيه",
+    "എന്തൊക്കെ കാര്യങ്ങളിൽ സഹായിക്കാം",
+    "എനിക്ക് എന്തൊക്കെ ചോദിക്കാം",
+    "നിങ്ങൾക്ക് എന്നെ എങ്ങനെ സഹായിക്കാം",
+}
+
+_FAST_CAPABILITY_REPLIES = {
+    "en-US": (
+        "Hi! Ask me about Saudi Arabia, TurnB or ScanB, or share a business "
+        "challenge and I'll explain how we can help."
+    ),
+    "ar-SA": (
+        "مرحبًا! اسألني عن السعودية أو TurnB أو ScanB، أو شاركني تحديًا في عملك "
+        "لأوضح كيف يمكننا مساعدتك."
+    ),
+    "ml-IN": (
+        "ഹായ്! സൗദി അറേബ്യ, TurnB, ScanB എന്നിവയെക്കുറിച്ച് ചോദിക്കാം; അല്ലെങ്കിൽ "
+        "നിങ്ങളുടെ ബിസിനസ് പ്രശ്നം പറഞ്ഞാൽ ഞങ്ങൾ എങ്ങനെ സഹായിക്കാമെന്ന് വിശദീകരിക്കാം."
+    ),
+}
+
+
+def fast_capability_reply(
+    transcript: str,
+    locale: str,
+    history: Sequence[ConversationTurn] = (),
+) -> AssistantReply | None:
+    """Answer an explicit assistant-scope question briefly without cloud calls."""
+    normalized = _normalize_fast_phrase(transcript)
+    for greeting in ("hi there ", "hello there ", "hi ", "hello ", "hey "):
+        if normalized.startswith(greeting):
+            normalized = normalized[len(greeting) :]
+            break
+    if normalized not in _FAST_CAPABILITY_QUESTIONS:
+        return None
+
+    # A bare scope question after substantive context can mean "how can you help
+    # with what I just told you?" Let the adaptive company route handle that.
+    if any(fast_greeting_reply(turn.user_text) is None for turn in history):
+        return None
+
+    try:
+        text = _FAST_CAPABILITY_REPLIES[locale]
+    except KeyError as exc:
+        raise VoiceDemoError(
+            f"Unsupported detected language: {locale or 'unknown'}"
+        ) from exc
+    return AssistantReply(
+        display_text=text,
+        spoken_text=text,
+        sources=(),
+        web_search_used=False,
+        route=ROUTE_COMPANY,
+    )
 
 
 @dataclass(frozen=True)
@@ -834,6 +905,7 @@ class SessionMemory:
             raise ValueError("max_turns must be at least 1")
         self.max_turns = max_turns
         self._turns: list[ConversationTurn] = []
+        self._company_discovery_questions_asked = 0
 
     @property
     def turns(self) -> tuple[ConversationTurn, ...]:
@@ -845,12 +917,19 @@ class SessionMemory:
         assistant_text: str,
         *,
         route: str = ROUTE_SAUDI,
+        is_company_discovery_question: bool = False,
     ) -> None:
+        if is_company_discovery_question:
+            self._company_discovery_questions_asked += 1
         self._turns.append(
             ConversationTurn(
                 user_text=normalize_product_names(user_text.strip()),
                 assistant_text=assistant_text.strip(),
                 route=route if route in {ROUTE_SAUDI, ROUTE_COMPANY} else ROUTE_SAUDI,
+                is_company_discovery_question=is_company_discovery_question,
+                company_discovery_questions_asked=(
+                    self._company_discovery_questions_asked
+                ),
             )
         )
         if len(self._turns) > self.max_turns:
@@ -858,6 +937,7 @@ class SessionMemory:
 
     def clear(self) -> None:
         self._turns.clear()
+        self._company_discovery_questions_asked = 0
 
 
 def _load_dotenv() -> None:
@@ -1109,9 +1189,14 @@ Grounding rules — these rules are mandatory:
    present that figure explicitly as a claim we report, in first person (for
    example, "we report 2x faster decision making..." or "our figures show..."),
    never as a guaranteed or typical result for every customer.
-6. For an advisory question, you may make a restrained conditional recommendation
-   by combining supported capabilities with company context explicitly supplied by
-   the user. Clearly signal that it is a possible fit, not a documented outcome.
+6. For an advisory question, make a restrained conditional recommendation by
+   combining supported capabilities with company context explicitly supplied by the
+   user. Once the context is sufficient, give a compact practical plan: briefly
+   reflect the problem, name no more than three relevant actions, and recommend one
+   sensible starting point such as a focused pilot when the evidence supports it.
+   Do not recite a broad service catalogue or ask for more profile details after a
+   useful recommendation is possible. Clearly signal that it is a possible fit, not
+   a documented outcome.
 7. If the evidence supports only part of the request, answer only that part, then
    briefly say that you do not have enough verified information about the remainder
    and recommend speaking with our sales team for an accurate answer.
@@ -1128,8 +1213,13 @@ Grounding rules — these rules are mandatory:
     unless the user explicitly asks for sources.
 11. Respond naturally for speech: direct, warm, concise, and normally one to three
     connected sentences. Lead with the answer and include no more than three useful
-    points. Do not add unsolicited offers, follow-up menus, repetitive conclusions,
-    or filler such as "Here are the key points."
+    points. Do not use headings, bullets, or numbered lists unless the user explicitly
+    requests a list or step-by-step format. A request for a "small plan" still means
+    a short connected spoken answer. Do not add unsolicited offers, follow-up menus,
+    repetitive conclusions, or filler such as "Here are the key points."
+    If asked only what this assistant can help with, answer in at most 25 words: it
+    can answer Saudi Arabia questions, explain TurnB and ScanB, and relate our
+    capabilities to a business challenge.
 12. Length is a strict voice-experience constraint. Use 20–40 words for a simple
     question, normally 40–65 words, and 65–85 words only for a genuinely complex
     question. Never exceed 100 words unless the user explicitly asks for a detailed,
@@ -2625,12 +2715,15 @@ class WebGroundedAssistant:
             else language_instruction(locale)
         )
         cache_route = "company" if is_company else "web"
+        cache_version = (
+            COMPANY_PROMPT_CACHE_VERSION if is_company else PROMPT_CACHE_VERSION
+        )
         parameters: dict[str, Any] = {
             "model": self.settings.azure_openai_deployment,
             "reasoning": {"effort": "low" if is_company else "none"},
             "service_tier": "priority",
             "prompt_cache_key": (
-                f"voice-{cache_route}-{locale}-rules-{PROMPT_CACHE_VERSION}"
+                f"voice-{cache_route}-{locale}-rules-{cache_version}"
             ),
             "prompt_cache_options": PROMPT_CACHE_OPTIONS,
             "max_output_tokens": 1600,
@@ -2674,6 +2767,7 @@ class WebGroundedAssistant:
             web_search_used=False,
             route=ROUTE_COMPANY,
             company_rag_used=False,
+            is_company_discovery_question=True,
         )
 
     @staticmethod
@@ -2749,6 +2843,9 @@ class WebGroundedAssistant:
         greeting_reply = fast_greeting_reply(transcript)
         if greeting_reply is not None:
             return greeting_reply
+        capability_reply = fast_capability_reply(transcript, locale, history)
+        if capability_reply is not None:
+            return capability_reply
 
         prepared = self._prepare_turn(transcript, history)
         if prepared is not None:
@@ -2782,6 +2879,17 @@ class WebGroundedAssistant:
             if on_spoken_chunk:
                 on_spoken_chunk(greeting_reply.spoken_text)
             return greeting_reply
+        capability_reply = fast_capability_reply(transcript, locale, history)
+        if capability_reply is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise VoiceDemoError("The response was cancelled.")
+            if on_stream_event:
+                on_stream_event("response.fast_capability")
+            if on_text_delta:
+                on_text_delta(capability_reply.display_text)
+            if on_spoken_chunk:
+                on_spoken_chunk(capability_reply.spoken_text)
+            return capability_reply
 
         prepared = self._prepare_turn(
             transcript,
@@ -3144,7 +3252,12 @@ def _answer_session_turn(
     print(latency_baseline.format_report(measurements, source="terminal"))
     # Keep only clean conversational text in memory; citation metadata remains
     # available in the terminal but is not resent on every follow-up.
-    memory.add(transcript, reply.spoken_text, route=reply.route)
+    memory.add(
+        transcript,
+        reply.spoken_text,
+        route=reply.route,
+        is_company_discovery_question=reply.is_company_discovery_question,
+    )
 
 
 def _run_voice_session(

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from app import Settings, WebGroundedAssistant, company_language_instruction
 from company_agent import (
+    MAX_COMPANY_DISCOVERY_QUESTIONS,
     RETRIEVAL_MULTI,
     RETRIEVAL_SINGLE,
     ROUTE_COMPANY,
@@ -122,7 +123,7 @@ class CompanyAgentTests(unittest.TestCase):
         )
         self.assertEqual(
             client.responses.calls[0]["prompt_cache_key"],
-            "voice-router-rules-v1",
+            "voice-router-rules-v4",
         )
         self.assertEqual(
             client.responses.calls[0]["prompt_cache_options"],
@@ -275,6 +276,108 @@ class CompanyAgentTests(unittest.TestCase):
             "Recent conversation", client.responses.calls[0]["input"][1]["content"]
         )
         self.assertIn("in concise English", cached_rules(client.responses.calls[0]))
+
+    def test_router_discovery_is_adaptive_and_problem_first(self):
+        client = FakeClient(
+            [
+                """{
+                    "route": "company",
+                    "subject": "TurnB retail inventory support",
+                    "standalone_query": "TurnB retail stockout and aged inventory solutions",
+                    "retrieval_mode": "multi",
+                    "needs_clarification": false,
+                    "clarification_question": "",
+                    "subqueries": [
+                        "TurnB stockout case study",
+                        "TurnB aged inventory case study"
+                    ]
+                }"""
+            ]
+        )
+        router = QuestionRouter(client, "gpt-5.6-luna")
+
+        decision = router.route(
+            "We run several retail stores and struggle with stockouts and aged stock."
+        )
+
+        self.assertFalse(decision.needs_clarification)
+        rules = cached_rules(client.responses.calls[0])
+        self.assertIn("adaptive, not as a fixed questionnaire", rules)
+        self.assertIn("Ask zero questions", rules)
+        self.assertIn("business problem or desired outcome matters most", rules)
+        self.assertIn("company name is optional", rules)
+        self.assertIn("stop immediately if there is enough context", rules)
+        self.assertIn("job title", rules)
+        self.assertIn("industry by itself is not enough", rules)
+        self.assertIn("This rule is mandatory", rules)
+        self.assertIn(
+            "Adaptive company discovery questions already asked: 0 of 3",
+            client.responses.calls[0]["input"][1]["content"],
+        )
+
+    def test_router_hard_stops_discovery_after_three_questions(self):
+        client = FakeClient(
+            [
+                """{
+                    "route": "company",
+                    "subject": "TurnB business advisory",
+                    "standalone_query": "TurnB business advisory based on available context",
+                    "retrieval_mode": "single",
+                    "needs_clarification": true,
+                    "clarification_question": "What is your role?",
+                    "subqueries": []
+                }"""
+            ]
+        )
+        history = [
+            ns(
+                user_text=f"Answer {index}",
+                assistant_text=f"Discovery question {index}?",
+                route="company",
+                is_company_discovery_question=True,
+            )
+            for index in range(MAX_COMPANY_DISCOVERY_QUESTIONS)
+        ]
+
+        decision = QuestionRouter(client, "gpt-5.6-luna").route(
+            "That is all I can share.",
+            history,
+        )
+
+        self.assertFalse(decision.needs_clarification)
+        self.assertEqual(decision.clarification_question, "")
+        current_input = client.responses.calls[0]["input"][1]["content"]
+        self.assertIn("3 of 3", current_input)
+        self.assertIn("[adaptive discovery question]", current_input)
+
+    def test_router_repairs_wrong_language_discovery_question(self):
+        client = FakeClient(
+            [
+                """{
+                    "route": "company",
+                    "subject": "TurnB business advisory",
+                    "standalone_query": "TurnB support for a distribution company",
+                    "retrieval_mode": "single",
+                    "needs_clarification": true,
+                    "clarification_question": "ما التحدي الرئيسي الذي تريد تحسينه؟",
+                    "subqueries": []
+                }"""
+            ]
+        )
+
+        decision = QuestionRouter(client, "gpt-5.6-luna").route(
+            "I am a distribution director. How can TurnB help me?"
+        )
+
+        self.assertTrue(decision.needs_clarification)
+        self.assertEqual(
+            decision.clarification_question,
+            "What is the main problem or priority you want to improve?",
+        )
+        self.assertIn(
+            "Latest user language: English",
+            client.responses.calls[0]["input"][1]["content"],
+        )
 
     def test_router_keeps_saudi_as_the_non_company_path(self):
         client = FakeClient(
@@ -568,7 +671,7 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertEqual(call["reasoning"], {"effort": "low"})
         self.assertEqual(call["service_tier"], "priority")
         self.assertEqual(call["max_output_tokens"], 1600)
-        self.assertEqual(call["prompt_cache_key"], "voice-company-en-US-rules-v1")
+        self.assertEqual(call["prompt_cache_key"], "voice-company-en-US-rules-v3")
         self.assertEqual(
             call["prompt_cache_options"], {"mode": "explicit", "ttl": "30m"}
         )
@@ -582,6 +685,9 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertIn("do not have enough verified information", rules)
         self.assertIn("Never exceed 100 words", rules)
         self.assertIn("words for a simple", rules)
+        self.assertIn("give a compact practical plan", rules)
+        self.assertIn("no more than three relevant actions", rules)
+        self.assertIn("Do not use headings, bullets, or numbered lists", rules)
         self.assertIn("ScanB has one approved capability", call["input"][1]["content"])
         self.assertEqual(reply.route, ROUTE_COMPANY)
         self.assertTrue(reply.company_rag_used)
@@ -626,6 +732,7 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertEqual(spoken, [prepared.decision.clarification_question])
         self.assertEqual(reply.route, ROUTE_COMPANY)
         self.assertFalse(reply.company_rag_used)
+        self.assertTrue(reply.is_company_discovery_question)
         self.assertEqual(events[0], "company.routing.started")
 
     def test_company_instruction_never_uses_empty_context_as_permission_to_guess(self):

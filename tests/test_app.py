@@ -23,6 +23,7 @@ from app import (
     conversation_input,
     detect_transcript_locale,
     extract_sources,
+    fast_capability_reply,
     fast_greeting_reply,
     language_instruction,
     is_passive_acknowledgement,
@@ -1329,6 +1330,40 @@ class AppTests(unittest.TestCase):
         self.assertEqual(stream_events, ["response.fast_greeting"])
         self.assertEqual(client.responses.calls, [])
 
+    def test_capability_question_gets_a_brief_local_answer(self):
+        client = FakeClient([])
+        assistant = WebGroundedAssistant(self.settings, client=client)
+
+        reply = assistant.answer(
+            "Hi, what all can you help me with?",
+            "en-US",
+        )
+
+        self.assertEqual(
+            reply.spoken_text,
+            "Hi! Ask me about Saudi Arabia, TurnB or ScanB, or share a business "
+            "challenge and I'll explain how we can help.",
+        )
+        self.assertEqual(reply.route, "company")
+        self.assertLessEqual(len(reply.spoken_text.split()), 25)
+        self.assertEqual(client.responses.calls, [])
+
+    def test_capability_shortcut_yields_to_substantive_conversation_context(self):
+        history = SessionMemory()
+        history.add(
+            "I lead risk at a lending company.",
+            "Thanks for the context.",
+            route="company",
+        )
+
+        reply = fast_capability_reply(
+            "What can you help me with?",
+            "en-US",
+            history.turns,
+        )
+
+        self.assertIsNone(reply)
+
     def test_session_memory_is_added_to_follow_up_input_and_cleared(self):
         memory = SessionMemory(max_turns=2)
         memory.add("Who is the CEO?", "The CEO is Alex.")
@@ -1365,6 +1400,33 @@ class AppTests(unittest.TestCase):
         memory.add("Tell me about scan bee", "ScanB is a product.")
 
         self.assertEqual(memory.turns[0].user_text, "Tell me about ScanB")
+
+    def test_session_memory_tracks_company_discovery_questions(self):
+        memory = SessionMemory()
+        memory.add(
+            "How can you help us?",
+            "What business problem are you trying to solve?",
+            route="company",
+            is_company_discovery_question=True,
+        )
+
+        self.assertTrue(memory.turns[0].is_company_discovery_question)
+        self.assertEqual(memory.turns[0].company_discovery_questions_asked, 1)
+
+    def test_discovery_count_survives_bounded_history_trimming(self):
+        memory = SessionMemory(max_turns=2)
+        memory.add(
+            "How can you help?",
+            "What problem are you solving?",
+            route="company",
+            is_company_discovery_question=True,
+        )
+        memory.add("We need forecasting.", "Which industry?", route="company")
+        memory.add("Retail.", "A grounded answer.", route="company")
+
+        self.assertEqual(len(memory.turns), 2)
+        self.assertFalse(memory.turns[0].is_company_discovery_question)
+        self.assertEqual(memory.turns[-1].company_discovery_questions_asked, 1)
 
     def test_answer_sends_existing_session_history(self):
         response = ns(

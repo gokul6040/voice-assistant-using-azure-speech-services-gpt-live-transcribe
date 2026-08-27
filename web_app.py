@@ -567,6 +567,11 @@ class BrowserVoiceController:
                     transcript,
                     reply.spoken_text,
                     route=getattr(reply, "route", "saudi"),
+                    is_company_discovery_question=getattr(
+                        reply,
+                        "is_company_discovery_question",
+                        False,
+                    ),
                 )
         finally:
             with self._lock:

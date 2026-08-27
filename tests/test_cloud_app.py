@@ -36,13 +36,18 @@ class FakeSpeech:
 class FakeAssistant:
     def __init__(self):
         self.transcripts = []
+        self.is_company_discovery_question = False
 
     def answer_stream(self, transcript, locale, **callbacks):
         self.transcripts.append(transcript)
         callbacks["on_stream_event"]("company.search.started")
         callbacks["on_spoken_chunk"]("First sentence.")
         callbacks["on_spoken_chunk"]("Second sentence.")
-        return SimpleNamespace(spoken_text="First sentence. Second sentence.", route="company")
+        return SimpleNamespace(
+            spoken_text="First sentence. Second sentence.",
+            route="company",
+            is_company_discovery_question=self.is_company_discovery_question,
+        )
 
 
 class FakeResponse:
@@ -159,6 +164,17 @@ class CloudVoiceServiceTests(unittest.TestCase):
         turns = service.get_session("browser-1").memory.turns
         self.assertEqual(len(turns), 1)
         self.assertEqual(turns[0].user_text, "Tell me about TurnB")
+
+    def test_stream_preserves_discovery_marker_in_session_memory(self):
+        service = self.make_service()
+        service.assistant.is_company_discovery_question = True
+        service.start_session("browser-1")
+
+        list(service.stream_answer("browser-1", "How can TurnB help us?"))
+
+        turn = service.get_session("browser-1").memory.turns[0]
+        self.assertTrue(turn.is_company_discovery_question)
+        self.assertEqual(turn.company_discovery_questions_asked, 1)
 
     def test_stream_normalizes_product_names_before_routing_and_memory(self):
         service = self.make_service()

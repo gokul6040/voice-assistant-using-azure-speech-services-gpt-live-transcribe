@@ -121,9 +121,13 @@ class CompanyAgentTests(unittest.TestCase):
             "\"your company\" when they refer to your own offering",
             cached_rules(client.responses.calls[0]),
         )
+        self.assertIn(
+            "public event such as LEAP 2026",
+            cached_rules(client.responses.calls[0]),
+        )
         self.assertEqual(
             client.responses.calls[0]["prompt_cache_key"],
-            "voice-router-rules-v4",
+            "voice-router-rules-v5",
         )
         self.assertEqual(
             client.responses.calls[0]["prompt_cache_options"],
@@ -671,7 +675,7 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertEqual(call["reasoning"], {"effort": "low"})
         self.assertEqual(call["service_tier"], "priority")
         self.assertEqual(call["max_output_tokens"], 1600)
-        self.assertEqual(call["prompt_cache_key"], "voice-company-en-US-rules-v5")
+        self.assertEqual(call["prompt_cache_key"], "voice-company-en-US-rules-v6")
         self.assertEqual(
             call["prompt_cache_options"], {"mode": "explicit", "ttl": "30m"}
         )
@@ -688,6 +692,13 @@ class CompanyAgentTests(unittest.TestCase):
         self.assertIn("give a compact practical plan", rules)
         self.assertIn("no more than three relevant actions", rules)
         self.assertIn("Do not use headings, bullets, or numbered lists", rules)
+        self.assertIn("SPOKEN INFORMATION-DENSITY GATE", rules)
+        self.assertIn("give only a standard high-level", rules)
+        self.assertIn("positioning statement", rules)
+        self.assertIn("do not list service pillars", rules)
+        self.assertIn("only when the user explicitly asks for that", rules)
+        self.assertIn("category or when a specific item is essential", rules)
+        self.assertIn("more than three plain-language areas first", rules)
         self.assertIn("ScanB has one approved capability", call["input"][1]["content"])
         self.assertEqual(reply.route, ROUTE_COMPANY)
         self.assertTrue(reply.company_rag_used)

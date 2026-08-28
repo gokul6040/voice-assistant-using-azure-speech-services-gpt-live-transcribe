@@ -698,6 +698,10 @@ button:focus-visible {
   -webkit-line-clamp: 2;
 }
 
+.live-subtitle-advancing {
+  animation: subtitle-advance 220ms ease-out both;
+}
+
 .audio-waveform {
   width: min(760px, 70vw);
   height: clamp(72px, 10.4vh, 116px);
@@ -1209,6 +1213,11 @@ button:focus-visible {
 
 @keyframes status-enter {
   from { opacity: 0; transform: translateY(7px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes subtitle-advance {
+  from { opacity: 0.56; transform: translateY(0.42em); }
   to { opacity: 1; transform: translateY(0); }
 }
 

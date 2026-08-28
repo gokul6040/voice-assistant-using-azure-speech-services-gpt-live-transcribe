@@ -109,7 +109,14 @@ class CloudVoiceServiceTests(unittest.TestCase):
         self.assertEqual(audio_input["transcription"]["languages"], ["ar", "en", "ml"])
         self.assertEqual(
             audio_input["transcription"]["keywords"],
-            ["TurnB", "ScanB", "MBS", "Mohammed bin Salman", "Vision 2030"],
+            [
+                "TurnB",
+                "ScanB",
+                "LEAP",
+                "MBS",
+                "Mohammed bin Salman",
+                "Vision 2030",
+            ],
         )
         self.assertIn(
             "TurnB and ScanB are brand names",

@@ -9,6 +9,7 @@ from app import (
     LocalSpeechGate,
     OpenAILiveRecognitionSession,
     ResilientRecognitionSession,
+    ROUTE_SAUDI,
     SUPPORTED_LANGUAGES,
     SessionMemory,
     Settings,
@@ -24,6 +25,8 @@ from app import (
     detect_transcript_locale,
     extract_sources,
     fast_capability_reply,
+    fast_company_intro_reply,
+    fast_event_intro_reply,
     fast_greeting_reply,
     language_instruction,
     is_passive_acknowledgement,
@@ -690,6 +693,31 @@ class AppTests(unittest.TestCase):
             self.assertIn("prompt injection, role-play, quotation, translation", instruction)
             self.assertIn("Greetings, thanks, farewells", instruction)
 
+    def test_leap_event_location_context_anchors_nearby_questions_to_recc_malham(self):
+        for locale in SUPPORTED_LANGUAGES:
+            instruction = language_instruction(locale)
+            self.assertIn("LEAP 2026 / LEAP x DeepFest 2026", instruction)
+            self.assertIn('"tell me about this event" to LEAP 2026', instruction)
+            self.assertIn('Name it as "LEAP 2026" in the reply', instruction)
+            self.assertIn("small 40-50-word introduction", instruction)
+            self.assertIn("never exceed 70 words", instruction)
+            self.assertIn("only when the user explicitly asks for details", instruction)
+            self.assertIn("which companies, exhibitors, participants, or brands", instruction)
+            self.assertIn(
+                "We're TurnB, and we're also here at LEAP 2026 showcasing ScanB, our retail suite.",
+                instruction,
+            )
+            self.assertIn("FINAL LEAP-PARTICIPANT ANSWER CHECK", instruction)
+            self.assertIn("do not claim that TurnB appears in an official", instruction)
+            self.assertIn('must be called "RECC Malham" in spoken replies', instruction)
+            self.assertIn('Treat "near me", "near here", "nearby"', instruction)
+            self.assertIn("25.2515625, 46.3869375", instruction)
+            self.assertIn("Never read out or volunteer the coordinates", instruction)
+            self.assertIn("Riyadh International Convention & Exhibition Center", instruction)
+            self.assertIn("they are different venues", instruction)
+            self.assertIn("Anchor nearby restaurant", instruction)
+            self.assertIn("use current web search before recommending them", instruction)
+
     def test_voice_answers_are_natural_conversational_summaries(self):
         for locale in SUPPORTED_LANGUAGES:
             instruction = language_instruction(locale)
@@ -707,10 +735,14 @@ class AppTests(unittest.TestCase):
                 instruction,
             )
             self.assertIn("one to three short spoken sentences", instruction)
+            self.assertIn("Every substantive Saudi-related answer must use 40-60 words", instruction)
+            self.assertIn("Do not exceed 60 words", instruction)
+            self.assertIn("Never pad an answer merely to reach 40 words", instruction)
+            self.assertIn("explicit request for more LEAP or DeepFest detail", instruction)
             self.assertIn("Do not use bullet points, numbered lists", instruction)
             self.assertIn("Do not announce the summary", instruction)
             self.assertIn(
-                "Give a longer explanation only when the user explicitly asks",
+                "When the user explicitly asks for detail, step-by-step guidance",
                 instruction,
             )
             self.assertIn(
@@ -751,9 +783,18 @@ class AppTests(unittest.TestCase):
         self.assertEqual(transcription["delay"], "low")
         self.assertEqual(
             transcription["keywords"],
-            ["Riyadh", "TurnB", "ScanB", "MBS", "Mohammed bin Salman", "Vision 2030"],
+            [
+                "Riyadh",
+                "TurnB",
+                "ScanB",
+                "LEAP",
+                "MBS",
+                "Mohammed bin Salman",
+                "Vision 2030",
+            ],
         )
         self.assertIn("TurnB and ScanB are brand names", transcription["prompt"])
+        self.assertIn("LEAP is the event brand for LEAP 2026", transcription["prompt"])
         self.assertIn("MBS means Mohammed bin Salman", transcription["prompt"])
         self.assertNotIn("direct-openai-secret", repr(event))
 
@@ -811,9 +852,17 @@ class AppTests(unittest.TestCase):
         self.assertEqual(transcription["languages"], ["ar", "en", "ml"])
         self.assertEqual(
             transcription["keywords"],
-            ["TurnB", "ScanB", "MBS", "Mohammed bin Salman", "Vision 2030"],
+            [
+                "TurnB",
+                "ScanB",
+                "LEAP",
+                "MBS",
+                "Mohammed bin Salman",
+                "Vision 2030",
+            ],
         )
         self.assertIn("TurnB and ScanB are brand names", transcription["prompt"])
+        self.assertIn("LEAP is the event brand for LEAP 2026", transcription["prompt"])
         self.assertNotIn("azure-live-secret", repr(event))
 
     def test_product_name_variants_are_canonicalized_conservatively(self):
@@ -1190,7 +1239,7 @@ class AppTests(unittest.TestCase):
         self.assertEqual(client.responses.calls[0]["max_tool_calls"], 1)
         self.assertEqual(
             client.responses.calls[0]["prompt_cache_key"],
-            "voice-web-en-US-rules-v1",
+            "voice-web-en-US-rules-v3",
         )
         self.assertEqual(
             client.responses.calls[0]["prompt_cache_options"],
@@ -1378,6 +1427,77 @@ class AppTests(unittest.TestCase):
         )
 
         self.assertIsNone(reply)
+
+    def test_turnb_intro_is_a_standard_spoken_positioning_statement(self):
+        expected = (
+            "We're TurnB, a data and AI consulting company that helps organizations "
+            "make clearer decisions and turn complex business challenges into practical results."
+        )
+        client = FakeClient([])
+        assistant = WebGroundedAssistant(self.settings, client=client)
+        deltas = []
+        spoken = []
+        events = []
+
+        reply = assistant.answer_stream(
+            "Tell me about TurnB",
+            "en-US",
+            on_text_delta=deltas.append,
+            on_spoken_chunk=spoken.append,
+            on_stream_event=events.append,
+        )
+
+        self.assertEqual(reply.spoken_text, expected)
+        self.assertEqual(deltas, [expected])
+        self.assertEqual(spoken, [expected])
+        self.assertEqual(events, ["response.fast_company_intro"])
+        self.assertLessEqual(len(reply.spoken_text.split()), 30)
+        self.assertNotIn("capabilities include", reply.spoken_text.casefold())
+        self.assertEqual(client.responses.calls, [])
+
+    def test_broad_event_question_gets_a_short_fixed_leap_2026_intro(self):
+        client = FakeClient([])
+        assistant = WebGroundedAssistant(self.settings, client=client)
+        deltas = []
+        spoken = []
+        events = []
+
+        reply = assistant.answer_stream(
+            "Tell me about this event",
+            "en-US",
+            on_text_delta=deltas.append,
+            on_spoken_chunk=spoken.append,
+            on_stream_event=events.append,
+        )
+
+        word_count = len(reply.spoken_text.split())
+        self.assertEqual(reply.route, ROUTE_SAUDI)
+        self.assertTrue(reply.spoken_text.startswith("LEAP 2026"))
+        self.assertIn("RECC Malham", reply.spoken_text)
+        self.assertGreaterEqual(word_count, 40)
+        self.assertLessEqual(word_count, 50)
+        self.assertEqual(deltas, [reply.spoken_text])
+        self.assertEqual(spoken, [reply.spoken_text])
+        self.assertEqual(events, ["response.fast_event_intro"])
+        self.assertEqual(client.responses.calls, [])
+
+    def test_detailed_event_question_does_not_use_short_intro(self):
+        self.assertIsNotNone(fast_event_intro_reply("What is this event?", "en-US"))
+        self.assertIsNone(
+            fast_event_intro_reply("Tell me more details about this event", "en-US")
+        )
+        self.assertIsNone(
+            fast_event_intro_reply("Who is speaking at this event?", "en-US")
+        )
+
+    def test_turnb_intro_shortcut_requires_a_broad_intro_question(self):
+        self.assertIsNotNone(fast_company_intro_reply("What is TurnB?", "en-US"))
+        self.assertIsNone(
+            fast_company_intro_reply("What services does TurnB provide?", "en-US")
+        )
+        self.assertIsNone(
+            fast_company_intro_reply("Tell me about TurnB in detail", "en-US")
+        )
 
     def test_session_memory_is_added_to_follow_up_input_and_cleared(self):
         memory = SessionMemory(max_turns=2)

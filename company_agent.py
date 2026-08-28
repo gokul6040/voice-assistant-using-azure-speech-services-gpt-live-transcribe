@@ -19,7 +19,7 @@ MAX_ROUTER_QUERY_CHARACTERS = 500
 MAX_CLARIFICATION_CHARACTERS = 300
 MAX_COMPANY_DISCOVERY_QUESTIONS = 3
 PROMPT_CACHE_OPTIONS = {"mode": "explicit", "ttl": "30m"}
-ROUTER_PROMPT_CACHE_KEY = "voice-router-rules-v4"
+ROUTER_PROMPT_CACHE_KEY = "voice-router-rules-v5"
 
 CLARIFICATION_FALLBACKS = {
     "en-US": "What is the main problem or priority you want to improve?",
@@ -213,6 +213,9 @@ Apply these principles:
 - A business or operational problem framed as something you could help with, have
   solved before, or have capability in is a company question. The same problem asked
   as a neutral request for general knowledge, with no reference to you, is not.
+- A question about which companies, exhibitors, participants, or brands are attending
+  or coming to a public event such as LEAP 2026 needs outside-world event information
+  and must use the saudi route, even though the generic word "companies" appears.
 - Treat TurnB's named concepts and service labels as company subjects even when the
   user does not also say TurnB: Data to Drive, AI to Scale, AI to Consult, Consult D5,
   White Box Clarity, and ScanB.

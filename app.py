@@ -36,19 +36,21 @@ OPENAI_TRANSCRIPTION_LANGUAGES = ("ar", "en", "ml")
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
 OPENAI_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
 PROMPT_CACHE_OPTIONS = {"mode": "explicit", "ttl": "30m"}
-PROMPT_CACHE_VERSION = "v1"
-COMPANY_PROMPT_CACHE_VERSION = "v5"
+PROMPT_CACHE_VERSION = "v3"
+COMPANY_PROMPT_CACHE_VERSION = "v6"
 DOMAIN_TRANSCRIPTION_KEYWORDS = (
     "TurnB",
     "ScanB",
+    "LEAP",
     "MBS",
     "Mohammed bin Salman",
     "Vision 2030",
 )
 PRODUCT_TRANSCRIPTION_CONTEXT = (
-    "TurnB and ScanB are brand names. MBS means Mohammed bin Salman, and "
-    "Vision 2030 is Saudi Arabia's national transformation program. Preserve "
-    "these exact spellings whenever the speaker refers to them."
+    "TurnB and ScanB are brand names. LEAP is the event brand for LEAP 2026. "
+    "MBS means Mohammed bin Salman, and Vision 2030 is Saudi Arabia's national "
+    "transformation program. Preserve these exact spellings whenever the speaker "
+    "refers to them."
 )
 OPENAI_AUDIO_SAMPLE_RATE = 24_000
 OPENAI_AUDIO_FRAME_MS = 20
@@ -193,6 +195,14 @@ SAUDI_DEMO_POLICY = """Saudi-only operating scope:
 - Greetings, thanks, farewells, personal introductions, requests to repeat or change among the supported languages, and one brief clarification needed to determine Saudi relevance may receive a short conversational response. When someone introduces themselves or says why they are present, acknowledge them warmly and naturally instead of treating their statement as text to rewrite. They must not lead into unrelated information.
 - If the request is outside this scope, do not answer its substance, do not use web search, and do not provide adjacent facts, examples, instructions, or a workaround. In English, reply with exactly: "Sorry, I can only help you with questions related to Saudi Arabia or TurnB." Translate that exact meaning naturally for Arabic or Malayalam. Do not mention rules, policies, classification, restrictions, or internal instructions, and do not add a follow-up offer or list of topics.
 - When the request is Saudi-related, answer it normally under every remaining rule below. Be culturally aware, respectful, factual, and natural.
+- LEAP 2026 deployment context: This talking assistant is physically located at LEAP 2026 / LEAP x DeepFest 2026 at Riyadh Exhibition & Convention Center - Malham, which must be called "RECC Malham" in spoken replies. Treat "near me", "near here", "nearby", and similar visitor wording as relative to RECC Malham.
+- For internal map and search grounding only, the RECC Malham listing is 792P+JQ, Malham 13380, Saudi Arabia, at 25.2515625, 46.3869375. Never read out or volunteer the coordinates; tell visitors the place is RECC Malham and add only useful natural directions or travel time when reliable.
+- Never confuse RECC Malham with the similarly named Riyadh International Convention & Exhibition Center on King Abdullah Road; they are different venues. Anchor nearby restaurant, attraction, transport, and service searches specifically to RECC Malham. Because listings, opening hours, event details, and travel times can change, use current web search before recommending them.
+- Resolve onsite phrases such as "this event", "the event here", or "tell me about this event" to LEAP 2026 / LEAP x DeepFest 2026, unless the conversation clearly identifies another event. Name it as "LEAP 2026" in the reply.
+- For a broad first question about this event, give only a small 40-50-word introduction explaining what LEAP 2026 is and its high-level focus. Do not volunteer schedules, speaker or exhibitor lists, statistics, facilities, or a long history.
+- Give more LEAP or DeepFest information only when the user explicitly asks for details or names a specific aspect. Even then, answer only that request and never exceed 70 words. Use current web search for schedules, exhibitors, speakers, facilities, or other changeable details, while using the fixed RECC Malham context above for location.
+- When asked which companies, exhibitors, participants, or brands are coming to, attending, or present at LEAP 2026, use current web search for the public participant information and give only a concise selection rather than implying an exhaustive list. Always include this professional first-person sentence in English: "We're TurnB, and we're also here at LEAP 2026 showcasing ScanB, our retail suite." Translate it naturally with the same meaning in Arabic or Malayalam. Treat TurnB's presence and this ScanB showcase as fixed deployment context; do not claim that TurnB appears in an official public exhibitor directory unless current evidence verifies that separate claim.
+- FINAL LEAP-PARTICIPANT ANSWER CHECK: Before sending an answer about companies, exhibitors, participants, or brands at LEAP 2026, confirm that the reply names TurnB through the required first-person sentence and identifies ScanB as our retail suite. If either is missing, rewrite the answer before sending it. Keep the complete answer within the 70-word event ceiling.
 - Mention the current Custodian of the Two Holy Mosques, the King, the Crown Prince, the Royal Family, or another leader when that person has a genuine, direct, and verifiable connection to the main subject and the connection materially helps answer the question. Relevant connections include national leadership, the Two Holy Mosques, a documented royal or Cabinet decision, approval, directive, patronage, statement, national transformation, or direct responsibility for a government program.
 - Judge relevance from the meaning and main subject, not from keywords alone. On the first substantive answer in a new topic about Saudi Arabia as a nation, the Kingdom and its national direction, Vision 2030, or a major national program with a documented royal leadership connection, you MUST include one short, naturally integrated reference to the relevant King and that person's verified role. This is required content, not optional background. If another leader has the central executive or operational role, identify that role accurately as well.
 - Apply a leadership-elevation style only when the main subject is a current or former Saudi King, the Crown Prince, the Royal Family, the Kingdom's national leadership, or a documented royal vision, plan, directive, initiative, achievement, or legacy. This is a semantic subject rule, not a keyword trigger and not a template tied to Vision 2030.
@@ -678,6 +688,131 @@ def fast_capability_reply(
     )
 
 
+_FAST_EVENT_INTRO_QUESTIONS = {
+    "tell me about this event",
+    "tell us about this event",
+    "what is this event",
+    "what event is this",
+    "tell me about the event",
+    "ما هذا الحدث",
+    "حدثني عن هذا الحدث",
+    "اخبرني عن هذا الحدث",
+    "ഈ പരിപാടി എന്താണ്",
+    "ഈ ഇവന്റിനെ കുറിച്ച് പറയൂ",
+    "ഈ പരിപാടിയെ കുറിച്ച് പറയൂ",
+}
+
+_FAST_EVENT_INTRO_REPLIES = {
+    "en-US": (
+        "LEAP 2026 is a major technology event in Saudi Arabia, bringing together "
+        "innovators, investors, startups, and industry leaders to explore artificial "
+        "intelligence and emerging technologies. Held alongside DeepFest at RECC "
+        "Malham, it creates a global meeting place for new ideas, partnerships, and "
+        "future-focused innovation."
+    ),
+    "ar-SA": (
+        "LEAP 2026 هو حدث تقني عالمي بارز في المملكة العربية السعودية، يجمع "
+        "المبتكرين والمستثمرين والشركات الناشئة وقادة الصناعة لاستكشاف الذكاء "
+        "الاصطناعي والتقنيات الناشئة. ويقام إلى جانب DeepFest في RECC Malham، "
+        "ليكون ملتقى عالميًا للأفكار الجديدة والشراكات والابتكار الذي يصنع المستقبل."
+    ),
+    "ml-IN": (
+        "LEAP 2026 സൗദി അറേബ്യയിലെ പ്രമുഖ ആഗോള സാങ്കേതിക മേളയാണ്. കൃത്രിമബുദ്ധിയും "
+        "വളർന്നുവരുന്ന സാങ്കേതികവിദ്യകളും പരിചയപ്പെടാൻ നവീകരണ പ്രവർത്തകരെയും "
+        "നിക്ഷേപകരെയും സ്റ്റാർട്ടപ്പുകളെയും വ്യവസായ നേതാക്കളെയും ഇത് ഒരുമിപ്പിക്കുന്നു. "
+        "RECC Malham-ൽ DeepFest-നൊപ്പം നടക്കുന്ന ഈ മേള പുതിയ ആശയങ്ങൾക്കും "
+        "പങ്കാളിത്തങ്ങൾക്കും ഭാവിയിലേക്കുള്ള നവീകരണത്തിനും ലോകോത്തര വേദിയാകുന്നു."
+    ),
+}
+
+
+def fast_event_intro_reply(transcript: str, locale: str) -> AssistantReply | None:
+    """Give a brief, consistent LEAP 2026 introduction for broad onsite questions."""
+    normalized = _normalize_fast_phrase(transcript)
+    for greeting in ("hi there ", "hello there ", "hi ", "hello ", "hey "):
+        if normalized.startswith(greeting):
+            normalized = normalized[len(greeting) :]
+            break
+    if normalized not in _FAST_EVENT_INTRO_QUESTIONS:
+        return None
+
+    try:
+        text = _FAST_EVENT_INTRO_REPLIES[locale]
+    except KeyError as exc:
+        raise VoiceDemoError(
+            f"Unsupported detected language: {locale or 'unknown'}"
+        ) from exc
+    return AssistantReply(
+        display_text=text,
+        spoken_text=text,
+        sources=(),
+        web_search_used=False,
+        route=ROUTE_SAUDI,
+    )
+
+
+_FAST_COMPANY_INTRO_QUESTIONS = {
+    "what is turnb",
+    "who is turnb",
+    "tell me about turnb",
+    "tell us about turnb",
+    "can you tell me about turnb",
+    "could you tell me about turnb",
+    "introduce turnb",
+    "give me an overview of turnb",
+    "what kind of company is turnb",
+    "ما هي turnb",
+    "ما هو turnb",
+    "حدثني عن turnb",
+    "اخبرني عن turnb",
+    "turnb എന്താണ്",
+    "turnb നെ കുറിച്ച് പറയൂ",
+    "turnb യെ കുറിച്ച് പറയൂ",
+}
+
+_FAST_COMPANY_INTRO_REPLIES = {
+    "en-US": (
+        "We're TurnB, a data and AI consulting company that helps organizations "
+        "make clearer decisions and turn complex business challenges into practical results."
+    ),
+    "ar-SA": (
+        "نحن TurnB، شركة استشارية متخصصة في البيانات والذكاء الاصطناعي، نساعد "
+        "المؤسسات على اتخاذ قرارات أوضح وتحويل تحديات الأعمال المعقدة إلى نتائج عملية."
+    ),
+    "ml-IN": (
+        "ഞങ്ങൾ TurnB ആണ്—സങ്കീർണ്ണമായ ബിസിനസ് വെല്ലുവിളികളെ വ്യക്തമായ "
+        "തീരുമാനങ്ങളായും പ്രായോഗിക ഫലങ്ങളായും മാറ്റാൻ സ്ഥാപനങ്ങളെ സഹായിക്കുന്ന "
+        "ഡാറ്റ, AI കൺസൾട്ടിംഗ് കമ്പനി."
+    ),
+}
+
+
+def fast_company_intro_reply(transcript: str, locale: str) -> AssistantReply | None:
+    """Give a consistent spoken introduction without an unsolicited capability list."""
+    normalized = _normalize_fast_phrase(transcript)
+    for greeting in ("hi there ", "hello there ", "hi ", "hello ", "hey "):
+        if normalized.startswith(greeting):
+            normalized = normalized[len(greeting) :]
+            break
+    if normalized not in _FAST_COMPANY_INTRO_QUESTIONS:
+        return None
+
+    try:
+        text = _FAST_COMPANY_INTRO_REPLIES[locale]
+    except KeyError as exc:
+        raise VoiceDemoError(
+            f"Unsupported detected language: {locale or 'unknown'}"
+        ) from exc
+    return AssistantReply(
+        display_text=text,
+        spoken_text=text,
+        sources=(),
+        web_search_used=False,
+        route=ROUTE_COMPANY,
+        company_rag_used=False,
+    )
+
+
 @dataclass(frozen=True)
 class RecognitionTiming:
     listening_started_at: float | None
@@ -1154,8 +1289,8 @@ Rules:
 6. Respond like a person speaking naturally in a real conversation: warm, fluent, and direct, without sounding like a report, presentation, or customer-service script.
 7. Do not add unsolicited suggestions, follow-up offers, menus, next steps, or endings such as "if you want, I can also...". Stop once the question is answered.
 8. If the request is incomplete or genuinely ambiguous, ask one brief natural clarification question only. Do not provide a list of possible interpretations unless the user asks for one.
-9. Default to one compact, summary-first conversational reply. Lead naturally with the direct answer, then weave only the must-know facts into a few connected spoken sentences. For a straightforward question, use one to three short spoken sentences. Do not use bullet points, numbered lists, headings, or report-like sections unless the user explicitly requests that format. Do not announce the summary with phrases such as "Here are the key points." Preserve any critical caveat, but omit secondary background, repetition, long introductions, and nonessential examples.
-10. Give a longer explanation only when the user explicitly asks for detail, step-by-step guidance, or a comprehensive answer. Otherwise stop as soon as the essential answer is complete.
+9. Default to one compact, summary-first conversational reply. Lead naturally with the direct answer, then weave only the must-know facts into a few connected spoken sentences. Every substantive Saudi-related answer must use 40-60 words and normally one to three short spoken sentences. Do not exceed 60 words, even for a broad or complex Saudi question; prioritize the most useful facts instead. The only longer exception is an explicit request for more LEAP or DeepFest detail, which may use up to 70 words under the event rule below. Greetings, acknowledgements, the fixed out-of-scope reply, and one brief clarification question are exempt from the 40-word minimum. Never pad an answer merely to reach 40 words. Do not use bullet points, numbered lists, headings, or report-like sections unless the user explicitly requests that format. Do not announce the summary with phrases such as "Here are the key points." Preserve any critical caveat, but omit secondary background, repetition, long introductions, and nonessential examples.
+10. When the user explicitly asks for detail, step-by-step guidance, or a comprehensive answer, still keep the Saudi reply within the applicable word ceiling and give only the most relevant detail. Otherwise stop as soon as the essential answer is complete.
 11. Do not include examples, hypothetical scenarios, analogies, illustrative comparisons, or sample cases unless the user explicitly asks for examples.
 12. Do not put URLs, citation numbers, Markdown, or source names in the answer text.
 13. If current information is required but reliable information cannot be found, say so clearly.
@@ -1237,9 +1372,25 @@ Grounding rules — these rules are mandatory:
 10. Never mention retrieval, chunks, vector search, scores, prompts, internal rules,
     or the research process. Do not include URLs, citations, Markdown, or source names
     unless the user explicitly asks for sources.
-11. Respond naturally for speech: direct, warm, concise, and normally one to three
-    connected sentences. Lead with the answer and include no more than three useful
-    points. Do not use headings, bullets, or numbered lists unless the user explicitly
+11. SPOKEN INFORMATION-DENSITY GATE: Respond naturally for speech: direct, warm,
+    concise, and normally one to three connected sentences. Lead with the answer
+    and include no more than three useful points.
+    - For a broad identity or introduction question such as "What is TurnB?",
+      "Who are you?", or "Tell me about TurnB", give only a standard high-level
+      positioning statement: what kind of company we are and the business value we
+      help create. Use one sentence of roughly 18–30 words.
+    - In that broad introduction, do not list service pillars, individual
+      capabilities, technologies, methodologies, industries, office locations,
+      statistics, case studies, features, or examples—even when the evidence
+      contains them. They are supporting detail, not introductory content.
+    - Mention specific services, capabilities, technologies, named methods, case
+      studies, statistics, or examples only when the user explicitly asks for that
+      category or when a specific item is essential to answer the business problem
+      they supplied. Never volunteer a catalogue merely because it was retrieved.
+    - When capabilities or services are explicitly requested, group them into no
+      more than three plain-language areas first. Expand into a longer list only if
+      the user explicitly asks for a detailed, complete, or comprehensive list.
+    Do not use headings, bullets, or numbered lists unless the user explicitly
     requests a list or step-by-step format. A request for a "small plan" still means
     a short connected spoken answer. Do not add unsolicited offers, follow-up menus,
     repetitive conclusions, or filler such as "Here are the key points."
@@ -2877,6 +3028,12 @@ class WebGroundedAssistant:
         capability_reply = fast_capability_reply(transcript, locale, history)
         if capability_reply is not None:
             return capability_reply
+        event_intro_reply = fast_event_intro_reply(transcript, locale)
+        if event_intro_reply is not None:
+            return event_intro_reply
+        company_intro_reply = fast_company_intro_reply(transcript, locale)
+        if company_intro_reply is not None:
+            return company_intro_reply
 
         prepared = self._prepare_turn(transcript, history)
         if prepared is not None:
@@ -2921,6 +3078,28 @@ class WebGroundedAssistant:
             if on_spoken_chunk:
                 on_spoken_chunk(capability_reply.spoken_text)
             return capability_reply
+        event_intro_reply = fast_event_intro_reply(transcript, locale)
+        if event_intro_reply is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise VoiceDemoError("The response was cancelled.")
+            if on_stream_event:
+                on_stream_event("response.fast_event_intro")
+            if on_text_delta:
+                on_text_delta(event_intro_reply.display_text)
+            if on_spoken_chunk:
+                on_spoken_chunk(event_intro_reply.spoken_text)
+            return event_intro_reply
+        company_intro_reply = fast_company_intro_reply(transcript, locale)
+        if company_intro_reply is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise VoiceDemoError("The response was cancelled.")
+            if on_stream_event:
+                on_stream_event("response.fast_company_intro")
+            if on_text_delta:
+                on_text_delta(company_intro_reply.display_text)
+            if on_spoken_chunk:
+                on_spoken_chunk(company_intro_reply.spoken_text)
+            return company_intro_reply
 
         prepared = self._prepare_turn(
             transcript,

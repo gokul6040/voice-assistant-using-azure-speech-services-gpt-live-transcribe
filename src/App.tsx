@@ -86,27 +86,83 @@ const PARTICLES = [
 
 const BROWSER_VAD_RMS_THRESHOLD = 0.015
 const BROWSER_VAD_SILENCE_MS = 950
+const DATA_CHANNEL_OPEN_TIMEOUT_MS = 12_000
+const SUBTITLE_PAGE_MAX_CHARACTERS = 88
 
-// Android Chrome moves output to the communication route the moment a microphone
-// capture starts, cutting whatever is mid-playback, so the welcome has to wait
-// for the capture. iOS does not do this, and its verified path starts the welcome
-// inside the Start gesture, so that ordering is kept untouched there.
-// The Apple WebKit stack keeps the ordering verified in c211458 (welcome inside
-// the Start gesture). Everything else waits for the capture. Detecting Apple
-// rather than Android puts unknown and desktop-spoofed platforms on the deferring
-// side: Android tablets default to desktop-site mode, which drops "Android" from
-// the UA entirely, so an /Android/ test silently left them with a clipped welcome.
-const IS_APPLE_TOUCH =
-  typeof navigator !== 'undefined' &&
-  (/iPad|iPhone|iPod/i.test(navigator.userAgent) ||
-    (navigator.maxTouchPoints > 1 && /Mac/i.test(navigator.platform || '')))
-const DEFERS_GREETING_UNTIL_CAPTURE = !IS_APPLE_TOUCH
+function paginateSubtitle(text: string, maxCharacters = SUBTITLE_PAGE_MAX_CHARACTERS) {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (!normalized) return ['']
+  if (normalized.length <= maxCharacters) return [normalized]
 
-// iOS routes play-and-record output to the earpiece receiver unless the audio
-// session says otherwise. No-op on browsers without the Audio Session API.
-function preferLoudspeaker() {
+  const pages: string[] = []
+  let current = ''
+  for (const word of normalized.split(' ')) {
+    const candidate = current ? `${current} ${word}` : word
+    if (candidate.length <= maxCharacters) {
+      current = candidate
+      continue
+    }
+    if (current) pages.push(current)
+    current = word
+  }
+  if (current) pages.push(current)
+  return pages
+}
+
+// Configure WebKit's audio category before capture changes it implicitly. Android
+// ignores this API. The greeting still waits until capture and WebRTC are ready,
+// because both mobile engines may switch their physical output route during setup.
+function prepareInteractiveAudioSession() {
   const session = (navigator as unknown as { audioSession?: { type: string } }).audioSession
-  if (session) session.type = 'play-and-record'
+  if (!session) return
+  try {
+    session.type = 'play-and-record'
+  } catch {
+    // Older/embedded WebKit builds may expose a read-only partial implementation.
+  }
+}
+
+function resetInteractiveAudioSession() {
+  const session = (navigator as unknown as { audioSession?: { type: string } }).audioSession
+  if (!session) return
+  // WebKit can retain the voice-call route after the last microphone track stops.
+  // Passing through playback before auto makes it re-evaluate the normal route.
+  try {
+    session.type = 'playback'
+    session.type = 'auto'
+  } catch {
+    // No-op on partial Audio Session API implementations.
+  }
+}
+
+function waitForDataChannelOpen(channel: RTCDataChannel) {
+  if (channel.readyState === 'open') return Promise.resolve()
+  if (channel.readyState === 'closing' || channel.readyState === 'closed') {
+    return Promise.reject(new Error('The voice connection closed before it was ready'))
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(
+      () => finish(new Error('The voice connection did not become ready in time')),
+      DATA_CHANNEL_OPEN_TIMEOUT_MS,
+    )
+    const cleanup = () => {
+      window.clearTimeout(timer)
+      channel.removeEventListener('open', onOpen)
+      channel.removeEventListener('close', onClose)
+      channel.removeEventListener('error', onError)
+    }
+    const finish = (error?: Error) => {
+      cleanup()
+      if (error) reject(error)
+      else resolve()
+    }
+    const onOpen = () => finish()
+    const onClose = () => finish(new Error('The voice connection closed before it was ready'))
+    const onError = () => finish(new Error('The voice connection failed while starting'))
+    channel.addEventListener('open', onOpen)
+    channel.addEventListener('close', onClose)
+    channel.addEventListener('error', onError)
+  })
 }
 
 function useVoiceBridge() {
@@ -120,9 +176,13 @@ function useVoiceBridge() {
   const responseAbortRef = useRef<AbortController | null>(null)
   const audioContextRef = useRef<AudioContext | null>(null)
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null)
+  const microphoneSourceRef = useRef<MediaStreamAudioSourceNode | null>(null)
+  const analyserRef = useRef<AnalyserNode | null>(null)
   const analyserFrameRef = useRef(0)
   const processingRef = useRef(false)
+  const acceptingSpeechRef = useRef(false)
   const activeRef = useRef(false)
+  const audioEpochRef = useRef(0)
   const partialsRef = useRef(new Map<string, string>())
   const speechDetectedRef = useRef(false)
   const silenceStartedRef = useRef(0)
@@ -192,27 +252,94 @@ function useVoiceBridge() {
 
   // iOS Safari only unlocks audio output inside a user gesture, so the context is
   // created and resumed on the Start tap and then reused for every spoken chunk.
-  const ensureAudioContext = useCallback((insideUserGesture = false) => {
-    const existing = audioContextRef.current
-    // A context built outside a user gesture -- or orphaned by a start that was
-    // cancelled mid-flight -- stays suspended forever on Android Chrome. Discard
-    // it while the Start tap is still active instead of reusing a dead context.
-    if (existing && (existing.state === 'closed' || (insideUserGesture && existing.state !== 'running'))) {
-      if (existing.state !== 'closed') void existing.close().catch(() => undefined)
-      audioContextRef.current = null
-    }
-    if (!audioContextRef.current) {
+  const ensureAudioContext = useCallback(() => {
+    if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
       const Ctor =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
       audioContextRef.current = new Ctor()
     }
     const context = audioContextRef.current
-    if (context.state === 'suspended') void context.resume()
-    // Keep playback on the loudspeaker instead of the iOS earpiece receiver.
-    preferLoudspeaker()
+    prepareInteractiveAudioSession()
+    // This function is called synchronously from the Start button. Resume and
+    // start a silent source while iOS still considers that tap active, then keep
+    // this same context for every welcome/answer and every later Start.
+    try {
+      void Promise.resolve(context.resume()).catch(() => undefined)
+      const unlock = context.createBufferSource()
+      unlock.buffer = context.createBuffer(1, 1, context.sampleRate)
+      unlock.connect(context.destination)
+      unlock.start(0)
+    } catch {
+      // Older WebKit can report running before accepting a zero-length primer.
+      // The real route primer below verifies the context once capture is ready.
+    }
     return context
   }, [])
+
+  const primeAudioOutput = useCallback(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const context = audioContextRef.current
+        if (!context || context.state === 'closed') {
+          reject(new Error('The audio output was not started'))
+          return
+        }
+        const audioEpoch = audioEpochRef.current
+        let settled = false
+        let timer = window.setTimeout(
+          () => finish(new Error('The audio output did not become ready')),
+          1_500,
+        )
+        let source: AudioBufferSourceNode | null = null
+        const cleanup = () => {
+          if (timer) window.clearTimeout(timer)
+          timer = 0
+          if (source && activeSourceRef.current === source) activeSourceRef.current = null
+          source = null
+        }
+        const finish = (error?: Error) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          if (error) reject(error)
+          else resolve()
+        }
+        let resumed: Promise<unknown>
+        try {
+          resumed = Promise.resolve(context.resume())
+        } catch {
+          resumed = Promise.resolve()
+        }
+        void resumed
+          .catch(() => undefined)
+          .then(() => {
+            if (
+              settled ||
+              !activeRef.current ||
+              audioEpochRef.current !== audioEpoch ||
+              context.state === 'closed'
+            ) {
+              finish()
+              return
+            }
+            try {
+              // Give the final mobile communication route a short inaudible run
+              // before the first spoken sample. This absorbs the route transition
+              // that was clipping the middle/start of the welcome on phones.
+              source = context.createBufferSource()
+              source.buffer = context.createBuffer(1, Math.ceil(context.sampleRate * 0.18), context.sampleRate)
+              source.connect(context.destination)
+              source.onended = () => finish()
+              activeSourceRef.current = source
+              source.start()
+            } catch {
+              finish(new Error('The audio output could not be prepared'))
+            }
+          })
+      }),
+    [],
+  )
 
   const playAudio = useCallback(
     (encodedAudio: string, _mimeType: string, subtitle: string, announceSpeaking = true) =>
@@ -226,25 +353,35 @@ function useVoiceBridge() {
           reject(new Error('The audio output was not started'))
           return
         }
+        const audioEpoch = audioEpochRef.current
+        const cancelled = () =>
+          !activeRef.current || audioEpochRef.current !== audioEpoch || context.state === 'closed'
         const binary = atob(encodedAudio)
         const bytes = new Uint8Array(binary.length)
         for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+        const subtitlePages = paginateSubtitle(subtitle)
         updateSnapshot({
           ...(announceSpeaking ? { state: 'speaking' as VoiceState, detail: 'Playing the response' } : {}),
-          subtitle,
+          subtitle: subtitlePages[0],
           inputLevel: 0,
         })
         let settled = false
         let watchdog = 0
         let playing: AudioBufferSourceNode | null = null
+        const subtitleTimers: number[] = []
         const clearWatchdog = () => {
           if (watchdog) window.clearTimeout(watchdog)
           watchdog = 0
+        }
+        const clearSubtitleTimers = () => {
+          for (const timer of subtitleTimers) window.clearTimeout(timer)
+          subtitleTimers.length = 0
         }
         const finish = () => {
           if (settled) return
           settled = true
           clearWatchdog()
+          clearSubtitleTimers()
           // Stop a source whose clock stalled, otherwise a later resume replays
           // this chunk on top of the one the caller has already moved on to.
           if (playing) {
@@ -262,13 +399,26 @@ function useVoiceBridge() {
           if (settled) return
           settled = true
           clearWatchdog()
+          clearSubtitleTimers()
+          if (playing) {
+            try {
+              playing.stop()
+            } catch {
+              // It may have ended while the failure was being handled.
+            }
+            if (activeSourceRef.current === playing) activeSourceRef.current = null
+            playing = null
+          }
           reject(error)
         }
         // Armed BEFORE the two legs that can stall. Neither resume() nor
         // decodeAudioData is guaranteed to settle on a context that WebKit or
         // Android has interrupted, and the start flow awaits this promise, so
         // arming only after decode (as this did) left the freeze reachable.
-        watchdog = window.setTimeout(finish, 6000)
+        watchdog = window.setTimeout(
+          () => fail(new Error('The audio output did not start in time')),
+          6_000,
+        )
         // Resume before scheduling: an Android audio-route change (the one the
         // microphone capture triggers) can leave the context suspended, and a
         // suspended context never advances its clock, so onended never fires.
@@ -294,21 +444,44 @@ function useVoiceBridge() {
                 // watchdog it arms cannot stop it, because finish() early-returns
                 // on settled.
                 if (settled) return
-                if (!activeRef.current || context.state === 'closed') {
+                if (cancelled()) {
                   finish()
                   return
                 }
-                const source = context.createBufferSource()
-                source.buffer = buffer
-                source.connect(context.destination)
-                source.onended = finish
-                activeSourceRef.current = source
-                playing = source
-                source.start()
-                // Decode is done, so swap the startup ceiling for one that
-                // matches the real clip length.
-                clearWatchdog()
-                watchdog = window.setTimeout(finish, buffer.duration * 1000 + 2000)
+                try {
+                  const source = context.createBufferSource()
+                  source.buffer = buffer
+                  source.connect(context.destination)
+                  source.onended = finish
+                  activeSourceRef.current = source
+                  playing = source
+                  source.start()
+                  if (subtitlePages.length > 1) {
+                    const totalCharacters = subtitlePages.reduce(
+                      (total, page) => total + page.length,
+                      0,
+                    )
+                    let precedingCharacters = subtitlePages[0].length
+                    for (let index = 1; index < subtitlePages.length; index += 1) {
+                      const delay =
+                        buffer.duration * 1000 * (precedingCharacters / totalCharacters)
+                      subtitleTimers.push(
+                        window.setTimeout(() => {
+                          if (!settled && !cancelled()) {
+                            updateSnapshot({ subtitle: subtitlePages[index] })
+                          }
+                        }, delay),
+                      )
+                      precedingCharacters += subtitlePages[index].length
+                    }
+                  }
+                  // Decode is done, so swap the startup ceiling for one that
+                  // matches the real clip length.
+                  clearWatchdog()
+                  watchdog = window.setTimeout(finish, buffer.duration * 1000 + 2000)
+                } catch {
+                  fail(new Error('The synthesized audio could not be started'))
+                }
               },
               () => fail(new Error('The synthesized audio could not be decoded')),
             )
@@ -321,6 +494,7 @@ function useVoiceBridge() {
     processingRef.current = false
     if (!activeRef.current) return
     setMicrophoneEnabled(true)
+    acceptingSpeechRef.current = true
     updateSnapshot({
       state: 'listening',
       detail: 'Speak naturally',
@@ -334,6 +508,7 @@ function useVoiceBridge() {
       transcript = transcript.trim()
       if (!transcript || !activeRef.current || processingRef.current) return
       processingRef.current = true
+      acceptingSpeechRef.current = false
       setMicrophoneEnabled(false)
       updateSnapshot({
         state: 'thinking',
@@ -402,6 +577,7 @@ function useVoiceBridge() {
         // The turn failed, but the session is still live: unmute so the next
         // question is heard instead of silently dropped.
         setMicrophoneEnabled(true)
+        acceptingSpeechRef.current = true
         updateSnapshot({
           state: 'error',
           detail: error instanceof Error ? error.message : 'The voice service failed',
@@ -422,6 +598,10 @@ function useVoiceBridge() {
       if (!context || context.state === 'closed') return
       const source = context.createMediaStreamSource(stream)
       const analyser = context.createAnalyser()
+      microphoneSourceRef.current?.disconnect()
+      analyserRef.current?.disconnect()
+      microphoneSourceRef.current = source
+      analyserRef.current = analyser
       analyser.fftSize = 512
       analyser.smoothingTimeConstant = 0.45
       source.connect(analyser)
@@ -431,7 +611,7 @@ function useVoiceBridge() {
         let sum = 0
         for (const sample of samples) sum += sample * sample
         const rms = Math.sqrt(sum / samples.length)
-        if (activeRef.current && !processingRef.current) {
+        if (activeRef.current && acceptingSpeechRef.current && !processingRef.current) {
           if (rms >= BROWSER_VAD_RMS_THRESHOLD) {
             speechDetectedRef.current = true
             silenceStartedRef.current = 0
@@ -462,6 +642,9 @@ function useVoiceBridge() {
   )
 
   const stopLocalMedia = useCallback(() => {
+    // Invalidate decoded-but-not-yet-started callbacks from the previous run.
+    audioEpochRef.current += 1
+    acceptingSpeechRef.current = false
     responseAbortRef.current?.abort()
     responseAbortRef.current = null
     try {
@@ -472,18 +655,27 @@ function useVoiceBridge() {
     activeSourceRef.current = null
     if (analyserFrameRef.current) cancelAnimationFrame(analyserFrameRef.current)
     analyserFrameRef.current = 0
-    void audioContextRef.current?.close().catch(() => undefined)
-    audioContextRef.current = null
+    microphoneSourceRef.current?.disconnect()
+    microphoneSourceRef.current = null
+    analyserRef.current?.disconnect()
+    analyserRef.current = null
     dataChannelRef.current?.close()
     dataChannelRef.current = null
     peerRef.current?.close()
     peerRef.current = null
     mediaRef.current?.getTracks().forEach((track) => track.stop())
     mediaRef.current = null
+    resetInteractiveAudioSession()
     partialsRef.current.clear()
     speechDetectedRef.current = false
     silenceStartedRef.current = 0
     processingRef.current = false
+  }, [])
+
+  const closeAudioOutput = useCallback(() => {
+    const context = audioContextRef.current
+    audioContextRef.current = null
+    if (context && context.state !== 'closed') void context.close().catch(() => undefined)
   }, [])
 
   useEffect(() => {
@@ -553,8 +745,9 @@ function useVoiceBridge() {
       runIdRef.current += 1
       activeRef.current = false
       stopLocalMedia()
+      closeAudioOutput()
     }
-  }, [fetchWithTimeout, loadGreeting, stopLocalMedia, updateSnapshot])
+  }, [closeAudioOutput, fetchWithTimeout, loadGreeting, stopLocalMedia, updateSnapshot])
 
   const sendCommand = useCallback(async (command: 'start' | 'stop') => {
     // Any newer tap supersedes this one. A start that is still awaiting the
@@ -593,47 +786,34 @@ function useVoiceBridge() {
         return
       }
 
-      // Must stay above the first await: iOS only grants audio output while the
-      // click gesture is still active. Passing true also discards a context left
-      // suspended by an earlier cancelled start, which is what silently killed
-      // playback on the second Start on Android.
-      ensureAudioContext(true)
+      // Keep this above the first await. This is the proven iOS fix: one Web Audio
+      // context is unlocked by the Start gesture and reused for every later clip.
+      ensureAudioContext()
 
       activeRef.current = true
+      acceptingSpeechRef.current = false
       updateSnapshot({ state: 'starting', detail: 'Requesting microphone access' })
       // Cached at mount, so this normally resolves instantly and only re-fetches
       // when that warm-up failed.
       const greetingReady = loadGreeting().catch(() => null)
-      const playGreeting = () =>
-        greetingReady
-          .then((greeting) =>
-            greeting ? playAudio(greeting.audio, greeting.mimeType, greeting.subtitle, false) : undefined,
-          )
-          .catch(() => undefined)
+      const playGreeting = async () => {
+        const greeting = await greetingReady
+        if (greeting) await playAudio(greeting.audio, greeting.mimeType, greeting.subtitle, false)
+      }
       const requestMicrophone = () =>
         navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           video: false,
         })
 
-      let greetingPlayback: Promise<unknown> | null = null
-      let mediaRequest: Promise<MediaStream> | null = null
-      if (DEFERS_GREETING_UNTIL_CAPTURE) {
-        // Android: the welcome has to wait for the capture, so open the capture
-        // now, alongside the session call, to win that time back.
-        mediaRequest = requestMicrophone()
-        mediaRequest.catch(() => undefined)
-      } else {
-        // Apple touch devices only. This is the ordering verified in c211458: the
-        // welcome starts inside the gesture window and the microphone is requested
-        // only afterwards. Desktop is NOT Apple-touch and takes the deferring
-        // branch above, which is harmless there because desktop does not switch
-        // audio routes when a capture starts.
-        greetingPlayback = playGreeting()
-      }
+      // Request capture immediately, but do not emit audible samples yet. The
+      // already-unlocked Web Audio context remains valid on iOS; waiting here only
+      // prevents microphone/WebRTC route changes from interrupting the welcome.
+      const mediaRequest = requestMicrophone()
+      mediaRequest.catch(() => undefined)
       const releaseMedia = () =>
         void mediaRequest
-          ?.then((stream) => stream.getTracks().forEach((track) => track.stop()))
+          .then((stream) => stream.getTracks().forEach((track) => track.stop()))
           .catch(() => undefined)
 
       let startResponse: Response
@@ -657,7 +837,7 @@ function useVoiceBridge() {
         return
       }
 
-      const media = await (mediaRequest ?? requestMicrophone())
+      const media = await mediaRequest
       if (superseded()) {
         media.getTracks().forEach((track) => track.stop())
         return
@@ -665,10 +845,9 @@ function useVoiceBridge() {
       mediaRef.current = media
       setMicrophoneEnabled(false)
       startLevelMeter(media)
-      // The capture is live now. Re-assert the loudspeaker because iOS has just
-      // switched the session to play-and-record, then release the held welcome.
-      preferLoudspeaker()
-      if (!greetingPlayback) greetingPlayback = playGreeting()
+      // Capture may have changed WebKit's category; re-assert the interactive
+      // session before negotiating the final WebRTC route.
+      prepareInteractiveAudioSession()
       const peer = new RTCPeerConnection()
       peerRef.current = peer
       peer.addTrack(media.getAudioTracks()[0], media)
@@ -762,6 +941,7 @@ function useVoiceBridge() {
       })
       if (!negotiation.ok) throw new Error(await responseError(negotiation))
       await peer.setRemoteDescription({ type: 'answer', sdp: await negotiation.text() })
+      await waitForDataChannelOpen(channel)
       if (superseded()) return
       updateSnapshot({
         provider: started.provider,
@@ -772,7 +952,11 @@ function useVoiceBridge() {
       // set across the await below disabled BOTH buttons for the whole welcome,
       // which made the cancellation path unreachable from the UI.
       setCommandPending(false)
-      await greetingPlayback
+      // WebRTC is now carrying the microphone and the physical route is final.
+      // Prime it silently, then play the welcome exactly once without clipping.
+      await primeAudioOutput()
+      if (superseded()) return
+      await playGreeting()
       if (superseded()) return
       finishListeningTurn()
     } catch (error) {
@@ -804,6 +988,7 @@ function useVoiceBridge() {
     finishListeningTurn,
     loadGreeting,
     playAudio,
+    primeAudioOutput,
     processTranscript,
     setMicrophoneEnabled,
     startLevelMeter,
@@ -1114,7 +1299,11 @@ function App() {
           {snapshot.state === 'error' && snapshot.detail ? (
             <p className="status-reason">{snapshot.detail}</p>
           ) : null}
-          <p className="live-subtitle" dir="auto">
+          <p
+            className={`live-subtitle${snapshot.state === 'speaking' ? ' live-subtitle-advancing' : ''}`}
+            dir="auto"
+            key={snapshot.state === 'speaking' ? snapshot.subtitle : snapshot.state}
+          >
             {snapshot.subtitle}
           </p>
         </div>

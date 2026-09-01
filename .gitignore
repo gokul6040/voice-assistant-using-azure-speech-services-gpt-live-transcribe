@@ -77,3 +77,22 @@ _golden_results*.json
 *-eval-results.json
 eval-output/
 *chunks*.jsonl
+
+# Office lock files. The repo tracks .docx guides and reports, so opening one
+# in Word drops a ~$name.docx sibling next to it.
+~$*
+
+# Env files that do not start with a dot, so the .env rules above miss them.
+*.env
+
+# The working copy lives in OneDrive, which forks a renamed duplicate of any
+# file edited on two machines instead of failing the sync.
+*conflicted copy*
+
+# Captured or synthesized speech. Nothing here is meant to be published, and
+# this repository is public.
+*.wav
+*.mp3
+*.m4a
+*.webm
+*.ogg
